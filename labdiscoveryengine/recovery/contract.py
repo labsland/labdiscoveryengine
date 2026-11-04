@@ -6,14 +6,35 @@ execution ownership changes. Methods raise on uncertainty instead of reporting
 success. No inheritance, plugin registration, process manager or hardware role
 is required.
 """
+import json
 from typing import Any, Protocol, Sequence
+
+
+def validate_generation(value):
+    """Return a JSON snapshot of the host and named Redis store generation.
+
+    Extra fields may bind adapter configuration. No component schema is assumed.
+    """
+    if not isinstance(value, dict) or not isinstance(value.get('boot'), str) or not value['boot']:
+        raise ValueError('Generation requires a nonempty host boot identity')
+    stores = value.get('stores')
+    if (not isinstance(stores, dict) or not stores.get('scheduler') or
+            any(not isinstance(k, str) or not k or not isinstance(v, str) or not v
+                for k, v in stores.items())):
+        raise ValueError('Generation requires named Redis run IDs including scheduler')
+    return json.loads(json.dumps(value, allow_nan=False))
 
 
 class RecoveryAdapter(Protocol):
     resources: Sequence[str]
 
-    def generation(self) -> Any:
-        """Validate storage; return its identity, or raise DependenciesUnavailable."""
+    def generation(self) -> dict:
+        """Return {boot: host boot ID, stores: {scheduler: Redis run ID, ...}}.
+
+        Validate storage or raise DependenciesUnavailable. Additional JSON fields
+        may bind configuration; resource membership must remain stable within a
+        generation. See validate_generation for the shared admission contract.
+        """
         ...
 
     def ensure_dependencies(self, epoch: str) -> None:

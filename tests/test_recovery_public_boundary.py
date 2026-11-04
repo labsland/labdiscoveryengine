@@ -59,3 +59,12 @@ class PublicBoundary(unittest.TestCase):
             self.assertNotIn(detail, source)
         functions = {node.name for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
         self.assertEqual(functions, {'canonical', 'save', 'read_pending_journals', 'read_probe_journals'})
+
+    def test_published_recovery_docs_are_generic_and_in_navigation(self):
+        index = (ROOT/'docs/source/index.rst').read_text()
+        for name in ('lab_recovery', 'serial_recovery'):
+            self.assertIn('   '+name, index)
+            source = (ROOT/('docs/source/'+name+'.rst')).read_text()
+            for detail in ('labsland-recovery', 'll-installer', 'Pico', 'CDC', 'by-id'):
+                self.assertNotIn(detail, source)
+        self.assertIn('lde-recovery', (ROOT/'docs/source/lab_recovery.rst').read_text())

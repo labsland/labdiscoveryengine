@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 from .state import read, save, exclusive
-from .contract import RecoveryAdapter
+from .contract import RecoveryAdapter, validate_generation
 
 
 class GenerationChanged(RuntimeError):
@@ -40,7 +40,7 @@ class Coordinator:
 
     def _same_generation(self, state):
         try:
-            if self.adapter.generation() != state['generation']:
+            if validate_generation(self.adapter.generation()) != state['generation']:
                 raise GenerationChanged('Storage or host generation changed during recovery')
         except Exception as error:
             # A persistence/validation failure can happen without a new Redis
@@ -59,7 +59,7 @@ class Coordinator:
             state = None
         # Corrupt records are not silently treated as a first installation.
         try:
-            generation = self.adapter.generation()
+            generation = validate_generation(self.adapter.generation())
         except DependenciesUnavailable:
             state = dict(version=1, epoch=uuid.uuid4().hex, generation=None,
                          phase='fencing', resources={})

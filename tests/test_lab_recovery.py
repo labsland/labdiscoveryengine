@@ -1,12 +1,15 @@
 """Crash boundaries for the recovery policy, without importing the web app."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'labdiscoveryengine/recovery'
+if os.environ.get('LDE_RECOVERY_TEST_INSTALLED') == '1':
+    PACKAGE = Path(importlib.util.find_spec('lde_recovery').origin).parent
 spec = importlib.util.spec_from_file_location('recovery_under_test', PACKAGE / '__init__.py',
                                              submodule_search_locations=[str(PACKAGE)])
 pkg = importlib.util.module_from_spec(spec); sys.modules[spec.name] = pkg; spec.loader.exec_module(pkg)
@@ -21,7 +24,7 @@ class PowerLoss(BaseException):
 class Adapter:
     resources = ['one', 'two']
     def __init__(self):
-        self.gen = {'scheduler': 'redis-a', 'backend': 'redis-b', 'boot': 'boot-a'}
+        self.gen = {'stores': {'scheduler': 'redis-a', 'backend': 'redis-b'}, 'boot': 'boot-a'}
         self.running = set(self.resources)
         self.held = set()
         self.identities = {r: 1 for r in self.resources}
@@ -122,7 +125,7 @@ class Recovery(unittest.TestCase):
         self.assertNotIn(('restore', 'two'), self.adapter.trace)
     def test_new_store_epoch_interrupts_all_old_sessions(self):
         first = self.coordinator.step(); self.adapter.students = ['new-student']
-        self.adapter.gen['backend'] = 'redis-c'
+        self.adapter.gen['stores']['backend'] = 'redis-c'
         second = self.coordinator.step()
         self.assertNotEqual(first['epoch'], second['epoch']); self.assertEqual(self.adapter.students, [])
     def test_failure_to_fence_prevents_any_session_retirement(self):
@@ -144,7 +147,7 @@ class Recovery(unittest.TestCase):
     def test_generation_change_during_restore_never_publishes_ready(self):
         original = self.adapter.restore
         def restore(name, epoch):
-            original(name, epoch); self.adapter.gen['scheduler'] = 'replacement'
+            original(name, epoch); self.adapter.gen['stores']['scheduler'] = 'replacement'
         self.adapter.restore = restore
         with self.assertRaises(GenerationChanged): self.coordinator.step()
         state = read(Path(self.tmp.name) / 'state.json')

@@ -53,3 +53,7 @@ def read_probe_journals(folder):
             raise ValueError('Invalid probe journal')
         records.append(state)
     return records
+
+
+if __name__ == '__main__':
+    raise SystemExit('Serial recovery CLI moved to a deployment adapter; update the service invocation.')
