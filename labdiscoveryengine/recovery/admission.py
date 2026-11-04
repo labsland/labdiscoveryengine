@@ -43,21 +43,3 @@ def snapshot(path, stores, resource=None, client_factory=redis.Redis.from_url,
         raise
     except Exception as error:
         raise Unavailable('recovery-state-unavailable') from error
-
-
-def install_backend_guard(app, path, stores, resource):
-    from flask import request, jsonify
-    @app.before_request
-    def recovery_guard():
-        # Liveness/read-only health is available while admission is closed.
-        if request.method == 'GET' and request.path.endswith('/healthcheck'):
-            return None
-        try:
-            epoch = snapshot(path, stores, resource)
-            # Session administration is issued only by the enabled scheduler.
-            # Old in-flight processors cannot create/dispose a new-era session.
-            if '/weblab/sessions/' in request.path or '/ldl/sessions/' in request.path:
-                if request.headers.get('X-Lab-Recovery-Epoch') != epoch:
-                    raise Unavailable('interrupted-session')
-        except Unavailable as error:
-            return jsonify(success=False, error=str(error)), 503

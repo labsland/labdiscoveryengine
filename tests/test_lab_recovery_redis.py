@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import redis.asyncio
 from tests.test_maintenance_redis import MaintenanceRedis, ASSIGN
 from labdiscoveryengine.recovery.ownership import TRANSITION, OwnershipLost
-from labdiscoveryengine.recovery.managed import INTERRUPT, INTERRUPT_RESOURCE, RELEASE
+from labdiscoveryengine.recovery.scheduler import INTERRUPT, INTERRUPT_RESOURCE, RELEASE
 from labdiscoveryengine.scheduling.asyncio import redis as scheduler_redis
 from tests.test_async_processor_cleanup import build_processor, processor_module
 

@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 from .state import read, save, exclusive
+from .contract import RecoveryAdapter
 
 
 class GenerationChanged(RuntimeError):
@@ -20,7 +21,7 @@ class DependenciesUnavailable(RuntimeError):
 
 
 class Coordinator:
-    def __init__(self, adapter, directory, clock=time.time):
+    def __init__(self, adapter: RecoveryAdapter, directory, clock=time.time):
         self.adapter = adapter
         self.directory = Path(directory)
         self.clock = clock

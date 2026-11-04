@@ -23,7 +23,7 @@ class ConnectionGeneration(unittest.TestCase):
         self.r.connection_pool.disconnect();self.proc.terminate();self.proc.wait(timeout=5);self.tmp.cleanup()
     def test_restarted_redis_cannot_replay_restored_queue_or_pipeline(self):
         import os,subprocess,time
-        from labsland_recovery.redis_connection import fenced_redis, RedisGenerationChanged
+        from lde_recovery.redis_connection import fenced_redis, RedisGenerationChanged
         port=self.r.connection_pool.connection_kwargs['port']
         self.r.rpush('jobs','old-job');self.r.save()
         with patch.dict(os.environ,LAB_RECOVERY_EXPECTED_REDIS_STORES=self.bindings()):
@@ -44,7 +44,7 @@ class ConnectionGeneration(unittest.TestCase):
         self.assertFalse(self.r.exists('stale-write'))
     def test_same_generation_reconnect_remains_usable(self):
         import os
-        from labsland_recovery.redis_connection import fenced_redis
+        from lde_recovery.redis_connection import fenced_redis
         with patch.dict(os.environ,LAB_RECOVERY_EXPECTED_REDIS_STORES=self.bindings()):
             client=fenced_redis('redis://127.0.0.1:%s/0' % self.r.connection_pool.connection_kwargs['port'])
         self.addCleanup(client.connection_pool.disconnect)
@@ -52,7 +52,7 @@ class ConnectionGeneration(unittest.TestCase):
         self.assertTrue(client.ping())
     def test_pubsub_reconnect_verifies_generation_before_resubscribing(self):
         import os,time
-        from labsland_recovery.redis_connection import fenced_redis
+        from lde_recovery.redis_connection import fenced_redis
         with patch.dict(os.environ,LAB_RECOVERY_EXPECTED_REDIS_STORES=self.bindings()):
             client=fenced_redis('redis://127.0.0.1:%s/0' % self.r.connection_pool.connection_kwargs['port'])
         self.addCleanup(client.connection_pool.disconnect)
@@ -64,14 +64,14 @@ class ConnectionGeneration(unittest.TestCase):
         self.assertEqual(pubsub.get_message(timeout=2)['data'],b'after-reconnect')
     def test_wrong_resolved_store_fails_at_startup(self):
         import os
-        from labsland_recovery.redis_connection import fenced_redis,RedisGenerationChanged
+        from lde_recovery.redis_connection import fenced_redis,RedisGenerationChanged
         with patch.dict(os.environ,LAB_RECOVERY_EXPECTED_REDIS_STORES=self.bindings('0'*40)):
             with self.assertRaises(RedisGenerationChanged):
                 fenced_redis('redis://127.0.0.1:%s/0' % self.r.connection_pool.connection_kwargs['port'])
 
     def test_same_server_wrong_database_is_rejected(self):
         import os
-        from labsland_recovery.redis_connection import fenced_redis
+        from lde_recovery.redis_connection import fenced_redis
         with patch.dict(os.environ, LAB_RECOVERY_EXPECTED_REDIS_STORES=self.bindings()):
             with self.assertRaises(ValueError):
                 fenced_redis('redis://127.0.0.1:%s/1' % self.r.connection_pool.connection_kwargs['port'])

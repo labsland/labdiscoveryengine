@@ -1,7 +1,7 @@
 """Atomic scheduler ownership checks for managed laboratory recovery.
 
 An HTTP check and dispatch cannot be atomic with Redis. The immutable epoch
-header fences delayed requests at PDLS; a cold boundary kills requests already
+header fences delayed requests at the backend; a cold boundary kills requests already
 accepted there before the new epoch is published. These two parts are required.
 """
 
