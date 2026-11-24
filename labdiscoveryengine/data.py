@@ -102,6 +102,7 @@ class Resource(NamedTuple):
 
     # Also acceptable: weblablib-v1.0
     api: str = "labdiscoverylib-v1.0"
+    retry_weblab_cleanup: bool = False
 
 
 class Laboratory(NamedTuple):

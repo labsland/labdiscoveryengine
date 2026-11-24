@@ -198,6 +198,12 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                 resource_healthchecks: List[Healthcheck] = _parse_healthchecks_config(resource_data.get('healthchecks')) or []
                 resource_cameras: List[Camera] = _parse_cameras_config(resource_data.get('cameras')) or []
                 resource_api = resource_data.get('api') or 'labdiscoverylib'
+                retry_weblab_cleanup = resource_data.get('retry_weblab_cleanup', False)
+                if type(retry_weblab_cleanup) is not bool or (
+                    retry_weblab_cleanup and not resource_api.startswith('weblablib')
+                ):
+                    raise InvalidConfigurationValueError(
+                        'retry_weblab_cleanup must be a boolean and requires the WebLabLib API when enabled')
 
                 if resource_login is None:
                     raise InvalidConfigurationValueError(f"Resource {resource_identifier} has no 'login' defined")
@@ -220,7 +226,8 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     features=resource_features,
                     healthchecks=resource_healthchecks,
                     cameras=resource_cameras,
-                    api=resource_api
+                    api=resource_api,
+                    retry_weblab_cleanup=retry_weblab_cleanup,
                 )
                 
                 added_resources.append(resource_identifier)

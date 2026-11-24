@@ -6,9 +6,12 @@ from unittest.mock import patch
 # Prefer installed dependencies. Stubs are only for minimal test environments;
 # installing them unconditionally poisons later HTTP/client regression modules.
 try:
-    import motor.motor_asyncio
     import aiohttp.web
     import aiohttp.client_exceptions
+except ImportError:
+    pass
+try:
+    import motor.motor_asyncio
 except ImportError:
     pass
 
@@ -51,6 +54,9 @@ class FakeAsyncRedis:
 
     async def hget(self, key, field):
         return self.values.get(key, {}).get(field)
+
+    async def get(self, key):
+        return self.values.get(key)
 
     async def hset(self, key, field, value):
         self.values.setdefault(key, {})[field] = value
@@ -101,7 +107,10 @@ class FakeClient:
     async def finish(self, session_id):
         self.finish_calls.append(session_id)
         if self.finish_values:
-            return self.finish_values.pop(0)
+            value = self.finish_values.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
         return -1
 
 
@@ -249,6 +258,47 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(store.values[reservation_key][ReservationKeys.parameters.status], ReservationKeys.states.broken)
         self.assertIn(resource_key, store.values)
+
+    async def test_opt_in_retries_only_the_same_owner_until_confirmed(self):
+        store = FakeAsyncRedis()
+        processor = build_processor()
+        processor.resource = processor.resource._replace(api='weblablib-v1.0', retry_weblab_cleanup=True)
+        processor.client = FakeClient([processor_module.aiohttp.ClientConnectionError(), 2, -1])
+        key = processor.reservation_keys.base()
+        owner = processor.resource_keys.assigned()
+        store.values[owner] = processor.reservation_id
+        store.values[key] = dict(status='ready')
+        sleeps = []
+        async def sleep(delay):
+            self.assertEqual(store.values[owner], processor.reservation_id)
+            self.assertEqual(store.values[key]['status'], 'finishing')
+            sleeps.append(delay)
+        with patch.object(processor_module, 'aioredis_store', store), \
+                patch.object(processor_module, 'is_mongo_active', return_value=False), \
+                patch.object(processor_module.asyncio, 'sleep', side_effect=sleep):
+            await processor.finish(None, 'session-1')
+        self.assertEqual(sleeps, [2, 2])
+        self.assertEqual(processor.client.finish_calls, ['session-1'] * 3)
+        self.assertEqual(store.values[key]['status'], 'finished')
+        self.assertNotIn(owner, store.values)
+
+    async def test_opt_in_retry_cannot_act_on_a_replacement_owner(self):
+        store = FakeAsyncRedis()
+        processor = build_processor()
+        processor.resource = processor.resource._replace(api='weblablib-v1.0', retry_weblab_cleanup=True)
+        processor.client = FakeClient([processor_module.aiohttp.ClientConnectionError(), -1])
+        key = processor.reservation_keys.base()
+        owner = processor.resource_keys.assigned()
+        store.values[owner] = processor.reservation_id
+        store.values[key] = dict(status='ready')
+        async def sleep(_):
+            store.values[owner] = 'replacement-reservation'
+        with patch.object(processor_module, 'aioredis_store', store), \
+                patch.object(processor_module.asyncio, 'sleep', side_effect=sleep):
+            with self.assertRaises(processor_module.OwnershipLost):
+                await processor.finish(None, 'session-1')
+        self.assertEqual(processor.client.finish_calls, ['session-1'])
+        self.assertEqual(store.values[owner], 'replacement-reservation')
 
 
 if __name__ == "__main__":

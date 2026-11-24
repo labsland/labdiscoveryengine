@@ -49,6 +49,7 @@ class ResourceReservationProcessor:
         self.recovery_epoch = None
         self.max_cleanup_finish_attempts = 60
         self.max_cleanup_finish_sleep = 30
+        self.weblab_cleanup_timeout = 180
         self.status_poll_max_attempts = 3
         self.status_poll_retry_delay = 1.0
 
@@ -385,6 +386,29 @@ class ResourceReservationProcessor:
                 )
                 await asyncio.sleep(self.status_poll_retry_delay)
     
+    async def _check_cleanup_owner(self):
+        await self.ownership()
+        if self.resource.retry_weblab_cleanup and not self.recovery_managed:
+            owner = await aioredis_store.get(self.resource_keys.assigned())
+            if owner != self.reservation_id:
+                raise OwnershipLost()
+
+    async def _finish_remote(self, session_id):
+        for attempt in range(self.max_cleanup_finish_attempts + 1):
+            await self._check_cleanup_owner()
+            try:
+                remaining = _coerce_should_finish(await self.client.finish(session_id))
+            except (aiohttp.ClientConnectionError, aiohttp.ClientResponseError, asyncio.TimeoutError) as error:
+                retryable = not isinstance(error, aiohttp.ClientResponseError) or error.status in (500, 502, 503, 504)
+                if not self.resource.retry_weblab_cleanup or not retryable:
+                    raise
+                remaining = 2
+            if remaining < 0:
+                return True
+            if attempt < self.max_cleanup_finish_attempts:
+                await asyncio.sleep(min(remaining or 1, self.max_cleanup_finish_sleep))
+        return False
+
     async def finish(self, reservation_request: Optional[ReservationRequest], session_id: Optional[str]):
         """
         Call the dispose method on the laboratory server and finish
@@ -401,26 +425,20 @@ class ResourceReservationProcessor:
             return await self.fail_closed('Missing or unexpected cleanup state')
 
         if session_id is not None:
-            # First, call the dispose method in the laboratory (as much as needed)
+            await self._check_cleanup_owner()
             await self.transition(ReservationKeys.states.finishing)
             try:
-                should_finish = _coerce_should_finish(await self.client.finish(session_id))
+                cleanup = self._finish_remote(session_id)
+                if self.resource.retry_weblab_cleanup:
+                    cleanup = asyncio.wait_for(cleanup, timeout=self.weblab_cleanup_timeout)
+                completed = await cleanup
+            except OwnershipLost:
+                raise
             except Exception:
                 return await self.fail_closed('Invalid or lost cleanup response')
-            cleanup_attempts = 0
-            while should_finish >= 0:
-                cleanup_attempts += 1
-                if cleanup_attempts > self.max_cleanup_finish_attempts:
-                    return await self.fail_closed(
-                        f"remote cleanup did not finish after {self.max_cleanup_finish_attempts} attempts"
-                    )
-                sleep_for = should_finish if should_finish > 0 else 1
-                await asyncio.sleep(min(float(sleep_for), self.max_cleanup_finish_sleep))
-                await self.ownership()
-                try:
-                    should_finish = _coerce_should_finish(await self.client.finish(session_id))
-                except Exception:
-                    return await self.fail_closed('Invalid or lost cleanup response')
+            if not completed:
+                return await self.fail_closed('Remote cleanup did not finish within its retry budget')
+            await self._check_cleanup_owner()
 
         # Then mark that we are indeed finished
         status = ReservationKeys.states.finished
