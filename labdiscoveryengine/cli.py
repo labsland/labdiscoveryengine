@@ -544,6 +544,39 @@ def worker_group():
     Worker-related commands
     """
 
+@worker_group.command('reconcile-cold-start')
+@click.option('--redis-run-id', required=True)
+@with_app
+def reconcile_cold_start(redis_run_id):
+    """Close interrupted reservations while all scheduler processes are stopped."""
+    from flask import current_app
+    from labdiscoveryengine.recovery.cold_start import reconcile
+    from labdiscoveryengine.scheduling.sync.web_api import redis_store
+    from labdiscoveryengine.utils import lde_config
+
+    if not current_app.config.get('COLD_START_RECOVERY') or current_app.config.get('LAB_RECOVERY_STATE_FILE'):
+        raise click.ClickException('Cold-start recovery is not enabled')
+    reconcile(redis_store, redis_run_id, lde_config.resources)
+
+
+@worker_group.command('release-cold-start-resource')
+@click.option('--redis-run-id', required=True)
+@click.option('--resource', required=True)
+@click.option('--expected-owner', default='')
+@with_app
+def release_cold_start_resource(redis_run_id, resource, expected_owner):
+    """Release an exact resource after independent verification of its baseline."""
+    from flask import current_app
+    from labdiscoveryengine.recovery.cold_start import release_verified
+    from labdiscoveryengine.scheduling.sync.web_api import redis_store
+    from labdiscoveryengine.utils import lde_config
+
+    if not current_app.config.get('COLD_START_RECOVERY') or resource not in lde_config.resources:
+        raise click.ClickException('Cold-start recovery is disabled or the resource is not configured')
+    if not release_verified(redis_store, redis_run_id, resource, expected_owner):
+        raise click.ClickException('Resource ownership or its recovery hold changed')
+
+
 @worker_group.command('run')
 @with_app
 def worker_run():

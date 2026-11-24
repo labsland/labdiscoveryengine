@@ -18,6 +18,14 @@ local priority = tonumber(ARGV[4])
 local current_user = ARGV[5]
 local resources = {} -- onwards
 
+local first_resource = 6
+if KEYS[1] then
+    local run = string.match(redis.call('INFO','server'), 'run_id:(%x+)')
+    if run ~= ARGV[6] or redis.call('get', KEYS[1]) ~= run
+        or redis.call('get', 'lde:running') ~= 'true' then return 0 end
+    first_resource = 7
+end
+
 local reservation_key = "lde:reservations:" .. reservation_id
 
 -- Defense in depth: no caller may reset an existing owner/session to pending.
@@ -25,7 +33,7 @@ if redis.call('exists', reservation_key) == 1 then
     return redis.error_reply('Reservation already exists')
 end
 
-for i = 6, #ARGV do
+for i = first_resource, #ARGV do
     table.insert(resources, ARGV[i])
 end
 
@@ -61,3 +69,5 @@ for i, resource in ipairs(resources) do
     redis.call("expire", queue_base_key .. "priorities", 3600)
     redis.call("publish", resource_base .. ":channel", reservation_id)
 end
+
+return 1

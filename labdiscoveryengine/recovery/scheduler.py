@@ -12,10 +12,16 @@ if status and status ~= 'finished' and status ~= 'unavailable' then
  redis.call('HSET',KEYS[1],'status','broken','recovery_interrupted',ARGV[2],
             'message','Laboratory restarted; please reserve again')
  redis.call('PUBLISH',KEYS[1] .. ':channel','broken')
- redis.call('EXPIRE',KEYS[1],3600)
- redis.call('EXPIRE',KEYS[1] .. ':resources',3600)
  local id = string.sub(KEYS[1],string.len('lde:reservations:')+1)
- redis.call('EXPIRE','lde:external-request:' .. id,604800)
+ if ARGV[3] == 'retain-owner' then
+  redis.call('PERSIST',KEYS[1])
+  redis.call('PERSIST',KEYS[1] .. ':resources')
+  redis.call('PERSIST','lde:external-request:' .. id)
+ else
+  redis.call('EXPIRE',KEYS[1],3600)
+  redis.call('EXPIRE',KEYS[1] .. ':resources',3600)
+  redis.call('EXPIRE','lde:external-request:' .. id,604800)
+ end
 end
 return 1
 """

@@ -3,9 +3,10 @@ import hashlib
 import json
 import re
 from typing import List, Optional
-from flask import Blueprint, jsonify, g, request
+from flask import Blueprint, current_app, jsonify, g, request
 
 from labdiscoveryengine.utils import lde_config
+from labdiscoveryengine.recovery.cold_start import AdmissionGenerationError, admission_generation
 
 from labdiscoveryengine.scheduling.data import ReservationRequest, ReservationStatus
 from labdiscoveryengine.scheduling.sync.discovery import discover_resources
@@ -17,7 +18,7 @@ from labdiscoveryengine.scheduling.sync.web_api import add_reservation, cancel_r
 external_v1_blueprint = Blueprint('external', __name__)
 
 
-def claim_external_request(identifier, fingerprint):
+def claim_external_request(identifier, fingerprint, generation=None):
     """Claim once, including after an older replay key expires beside an owner.
 
     An existing reservation is never admission scratch space. A retained hash
@@ -25,6 +26,11 @@ def claim_external_request(identifier, fingerprint):
     reconciliation, not overwrite. Claim and existence check must be atomic.
     """
     return redis_store.eval("""
+        if ARGV[2] ~= '' then
+            local run = string.match(redis.call('INFO','server'), 'run_id:(%x+)')
+            if run ~= ARGV[2] or redis.call('get','lde:cold-start-generation') ~= run
+                or redis.call('get','lde:running') ~= 'true' then return -3 end
+        end
         local existing = redis.call('get', KEYS[1])
         if existing then
             if existing == ARGV[1] then return 0 else return -1 end
@@ -38,7 +44,7 @@ def claim_external_request(identifier, fingerprint):
         redis.call('set', KEYS[1], ARGV[1], 'EX', 604800)
         return 1
     """, 2, 'lde:external-request:' + identifier,
-        ReservationKeys(identifier).base(), fingerprint)
+        ReservationKeys(identifier).base(), fingerprint, generation or '')
 
 
 @external_v1_blueprint.after_request
@@ -74,7 +80,13 @@ def before_request():
 
 @external_v1_blueprint.route('/')
 def index():
-    return jsonify(success=True, message=f'Hi {g.external_username}!')
+    response = dict(success=True, message=f'Hi {g.external_username}!')
+    if current_app.config.get('COLD_START_RECOVERY'):
+        try:
+            response['requestGeneration'] = admission_generation(redis_store)
+        except AdmissionGenerationError:
+            return jsonify(success=False, code='recovering', message='Laboratory is recovering'), 503
+    return jsonify(**response)
 
 @external_v1_blueprint.route('/reservations/', methods=['GET', 'POST'])
 def reservations():
@@ -166,6 +178,15 @@ def reservations():
 
         identifier = secrets.token_urlsafe()
         request_id = request_data.get('requestId')
+        generation = None
+        if current_app.config.get('COLD_START_RECOVERY'):
+            try:
+                generation = admission_generation(redis_store)
+            except AdmissionGenerationError:
+                return jsonify(success=False, code='recovering', message='Laboratory is recovering'), 503
+            if not request_id or request_data.get('requestGeneration') != generation:
+                return jsonify(success=False, code='stale-request-generation',
+                               message='Laboratory restarted; please reserve again'), 409
         if request_id is not None:
             if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', request_id):
                 return jsonify(success=False, message='Invalid requestId'), 400
@@ -173,8 +194,12 @@ def reservations():
             fingerprint = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
             # Claim before invoking admission. An interrupted claim must NEVER
             # repeat admission: status may exist even if the HTTP response was lost.
-            claim = claim_external_request(identifier, fingerprint)
+            claim = (claim_external_request(identifier, fingerprint, generation) if generation
+                     else claim_external_request(identifier, fingerprint))
             if claim != 1:
+                if claim == -3:
+                    return jsonify(success=False, code='stale-request-generation',
+                                   message='Laboratory restarted; please reserve again'), 409
                 if claim == -1:
                     return jsonify(success=False, message='requestId was used for different parameters'), 409
                 if claim == -2:
@@ -201,7 +226,14 @@ def reservations():
             server_initial_data=server_initial_data or None,
         )
 
-        reservation_status: ReservationStatus = add_reservation(reservation_request=reservation_request)
+        try:
+            if generation:
+                reservation_status = add_reservation(reservation_request, generation)
+            else:
+                reservation_status = add_reservation(reservation_request=reservation_request)
+        except AdmissionGenerationError:
+            return jsonify(success=False, code='stale-request-generation',
+                           message='Laboratory restarted; please reserve again'), 409
 
         response_data = reservation_status.todict()
         response_data.setdefault('message', 'Reservation added')

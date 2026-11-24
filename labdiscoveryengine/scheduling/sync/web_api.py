@@ -14,6 +14,12 @@ from flask_redis import FlaskRedis
 from labdiscoveryengine.scheduling.keys import ReservationKeys, ResourceKeys, UserKeys
 from labdiscoveryengine import mongo
 
+from redis.exceptions import WatchError
+
+from labdiscoveryengine.recovery.cold_start import (
+    AdmissionGenerationError, GENERATION_KEY, admission_generation,
+)
+
 from ..data import ReservationRequest, ReservationStatus, ResourceHealth
 from ..trusted_data import validate_request
 from ..redis_scripts import ScriptNames, SCRIPT_FILES
@@ -54,7 +60,7 @@ class SyncLuaScripts:
                 script_content = f.read()
                 self._SCRIPT_INSTANCES[script_name] = redis_store.register_script(script_content)
 
-    def store_reservation(self, reservation_request: ReservationRequest):
+    def store_reservation(self, reservation_request: ReservationRequest, generation=None):
         """
         Stores a reservation in the redis database in a single transaction
         """
@@ -67,9 +73,15 @@ class SyncLuaScripts:
 
         args = [reservation_id, reservation_metadata, laboratory, priority, user_identifier]
         # resources is passed as a list after
+        if generation:
+            args.append(generation)
         args.extend(resources)
 
-        self._run_lua_script(ScriptNames.store_reservation, args=args)
+        if generation:
+            if not self._run_lua_script(ScriptNames.store_reservation, keys=[GENERATION_KEY], args=args):
+                raise AdmissionGenerationError('Laboratory restarted before queuing')
+        else:
+            self._run_lua_script(ScriptNames.store_reservation, args=args)
 
     def get_reservation_status(self, reservation_id: str) -> ReservationStatus:
         """
@@ -110,7 +122,7 @@ def initialize_web(app: Flask):
     sync_lua_scripts.initialize_web_lua_scripts()
     
 
-def add_reservation(reservation_request: ReservationRequest) -> ReservationStatus:
+def add_reservation(reservation_request: ReservationRequest, generation=None) -> ReservationStatus:
     validate_request(reservation_request, config=lde_config)
     candidate_resources = list(reservation_request.resources)
     if reservation_request.features:
@@ -126,6 +138,10 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
 
     from flask import current_app, has_app_context
     recovery_file = current_app.config.get('LAB_RECOVERY_STATE_FILE') if has_app_context() else None
+    if has_app_context() and current_app.config.get('COLD_START_RECOVERY'):
+        generation = generation or admission_generation(redis_store)
+        candidate_resources = [name for name in candidate_resources if not redis_store.exists(
+            ResourceKeys(name).base() + ':recovery-hold')]
     if recovery_file:
         from pathlib import Path
         try:
@@ -161,6 +177,7 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
                 reservation_request=reservation_request._replace(resources=candidate_resources),
                 status=ReservationKeys.states.broken,
                 message=message,
+                generation=generation,
             )
             return ReservationStatus(
                 status=ReservationKeys.states.broken,
@@ -176,6 +193,7 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
             reservation_request=reservation_request._replace(resources=[]),
             status=ReservationKeys.states.unavailable,
             message=message,
+            generation=generation,
         )
         return ReservationStatus(
             status=ReservationKeys.states.unavailable,
@@ -206,28 +224,41 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
             "end_reservation": None,
         })
 
-    sync_lua_scripts.store_reservation(reservation_request)
+    if generation:
+        sync_lua_scripts.store_reservation(reservation_request, generation)
+    else:
+        sync_lua_scripts.store_reservation(reservation_request)
     return sync_lua_scripts.get_reservation_status(reservation_request.identifier)
 
 
-def _store_terminal_reservation(reservation_request: ReservationRequest, status: str, message: str):
+def _store_terminal_reservation(reservation_request: ReservationRequest, status: str, message: str, generation=None):
     reservation_id = reservation_request.identifier
     reservation_keys = ReservationKeys(reservation_id)
     user_reservations_key = UserKeys(reservation_request.user_identifier).reservations()
     metadata = json.dumps(reservation_request.todict())
 
-    pipeline = redis_store.pipeline()
-    pipeline.hset(reservation_keys.base(), mapping={
-        ReservationKeys.parameters.status: status,
-        ReservationKeys.parameters.laboratory: reservation_request.laboratory,
-        ReservationKeys.parameters.metadata: metadata,
-        ReservationKeys.parameters.message: message,
-    })
-    pipeline.expire(reservation_keys.base(), 3600)
-    pipeline.sadd(user_reservations_key, reservation_id)
-    pipeline.expire(user_reservations_key, 3600)
-    pipeline.publish(reservation_keys.channel(), status)
-    pipeline.execute()
+    with redis_store.pipeline() as pipeline:
+        if generation:
+            pipeline.watch(GENERATION_KEY, 'lde:running', reservation_keys.base())
+            if (pipeline.info('server')['run_id'] != generation or
+                    pipeline.get(GENERATION_KEY) != generation or pipeline.get('lde:running') != 'true'
+                    or pipeline.exists(reservation_keys.base())):
+                raise AdmissionGenerationError('Laboratory restarted or reservation already exists')
+            pipeline.multi()
+        pipeline.hset(reservation_keys.base(), mapping={
+            ReservationKeys.parameters.status: status,
+            ReservationKeys.parameters.laboratory: reservation_request.laboratory,
+            ReservationKeys.parameters.metadata: metadata,
+            ReservationKeys.parameters.message: message,
+        })
+        pipeline.expire(reservation_keys.base(), 3600)
+        pipeline.sadd(user_reservations_key, reservation_id)
+        pipeline.expire(user_reservations_key, 3600)
+        pipeline.publish(reservation_keys.channel(), status)
+        try:
+            pipeline.execute()
+        except WatchError as error:
+            raise AdmissionGenerationError('Laboratory changed before recording reservation') from error
 
 def _owns_reservation(username: str, reservation_id: str) -> bool:
     # The legacy per-user index can expire independently of a long-lived owned

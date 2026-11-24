@@ -3,7 +3,7 @@ import os
 import sys
 from typing import Dict, Optional
 from babel import Locale
-from flask import Flask, has_request_context, request, session
+from flask import Flask, has_request_context, jsonify, request, session
 
 import yaml
 from flask_babel import Babel
@@ -55,6 +55,12 @@ def create_app(config_name: Optional[str] = None):
         config_name = 'default'
 
     app = Flask(__name__)
+
+    from labdiscoveryengine.recovery.cold_start import AdmissionGenerationError
+
+    @app.errorhandler(AdmissionGenerationError)
+    def admission_recovering(error):
+        return jsonify(success=False, code='recovering', message='Laboratory is recovering'), 503
 
     # Load the configuration from configuration.yml BEFORE importing the
     # configuration.variables module, so it uses os.environ which can be

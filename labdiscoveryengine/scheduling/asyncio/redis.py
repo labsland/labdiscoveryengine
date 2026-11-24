@@ -82,6 +82,14 @@ async def initialize_redis():
         if state.get('phase') != 'managed' or state['generation']['stores']['scheduler'] != run_id:
             raise RuntimeError('Laboratory recovery has not fenced this Redis generation')
         maintenance_run_id = run_id
+    if current_app.config.get('COLD_START_RECOVERY'):
+        from labdiscoveryengine.recovery.cold_start import GENERATION_KEY
+        if recovery_file:
+            raise RuntimeError('Cold-start and managed recovery are mutually exclusive')
+        run_id = (await redis_obj.info('server'))['run_id']
+        if await redis_obj.get(GENERATION_KEY) != run_id:
+            raise RuntimeError('Cold-start reconciliation has not completed')
+        maintenance_run_id = run_id
     await aioredis_store.set("lde:running", "true")
     await async_lua_scripts.initialize_asyncio_lua_scripts()
     if folder and maintenance_run_id:
