@@ -300,6 +300,15 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(processor.client.finish_calls, ['session-1'])
         self.assertEqual(store.values[owner], 'replacement-reservation')
 
+    async def test_opt_in_exhausted_status_poll_moves_known_session_to_cleanup(self):
+        processor = build_processor()
+        processor.resource = processor.resource._replace(api='weblablib-v1.0', retry_weblab_cleanup=True)
+        with patch.object(processor, 'deadline_remaining', return_value=60), \
+                patch.object(processor, 'get_should_finish_with_retry',
+                             side_effect=processor_module.aiohttp.ClientConnectionError):
+            status = await processor.wait_for_reservation_being_over('session-1')
+        self.assertEqual(status, ReservationKeys.states.finishing)
+
 
 if __name__ == "__main__":
     unittest.main()

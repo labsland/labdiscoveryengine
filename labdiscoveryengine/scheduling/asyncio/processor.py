@@ -32,6 +32,13 @@ def _coerce_should_finish(value) -> float:
         raise ValueError('Invalid cleanup response')
     return result
 
+
+def _temporary_backend_failure(error):
+    if isinstance(error, aiohttp.ClientResponseError):
+        return error.status in (500, 502, 503, 504)
+    return isinstance(error, (aiohttp.ClientConnectionError, asyncio.TimeoutError))
+
+
 class ResourceReservationProcessor:
     """
     A resource reservations processor takes a reservation and tries to process it.
@@ -332,6 +339,12 @@ class ResourceReservationProcessor:
         except asyncio.TimeoutError:
             await self.expire_session('session_deadline')
             return ReservationKeys.states.finishing
+        except aiohttp.ClientError as error:
+            if not session_id or not self.resource.retry_weblab_cleanup or not _temporary_backend_failure(error):
+                raise
+            # The exact session is known. Keep its owner and try its verified
+            # disposal even if the status poll exhausted its transport retries.
+            return ReservationKeys.states.finishing
         # should_finish is either the time left or for next poll or -1 if it finished
         # if it is exactly zero, it might wait forever
 
@@ -398,9 +411,8 @@ class ResourceReservationProcessor:
             await self._check_cleanup_owner()
             try:
                 remaining = _coerce_should_finish(await self.client.finish(session_id))
-            except (aiohttp.ClientConnectionError, aiohttp.ClientResponseError, asyncio.TimeoutError) as error:
-                retryable = not isinstance(error, aiohttp.ClientResponseError) or error.status in (500, 502, 503, 504)
-                if not self.resource.retry_weblab_cleanup or not retryable:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                if not self.resource.retry_weblab_cleanup or not _temporary_backend_failure(error):
                     raise
                 remaining = 2
             if remaining < 0:
