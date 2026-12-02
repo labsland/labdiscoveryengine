@@ -65,9 +65,9 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
             self.store.set('lde:resources:resource-1:recovery-epoch', 'epoch-1')
         self.assertEqual(self.assign(args=['resource-1', self.run_id if managed else '', 'epoch-1' if managed else '', timeout]), self.p.reservation_id)
 
-    def assert_terminal_retained(self):
+    def assert_access_closed_and_owner_retained(self, expected_status='broken'):
         state = self.status(args=[self.p.reservation_id])
-        self.assertEqual(state[0], 'broken', state)
+        self.assertEqual(state[0], expected_status, state)
         self.assertFalse(state[1]); self.assertFalse(state[3])
         self.assertEqual(self.store.get(self.owner), self.p.reservation_id)
         self.assertEqual(self.store.ttl(self.owner), -1)
@@ -86,10 +86,10 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         self.claim(timeout=.05)
         self.assertEqual(self.status(args=[self.p.reservation_id])[0], 'pending')
         await asyncio.sleep(.07)  # No processor runs after the atomic claim.
-        self.assert_terminal_retained()
+        self.assert_access_closed_and_owner_retained()
         # A delayed HTTP success / worker write must not resurrect its URL.
         self.store.hset(self.key, mapping=dict(status='ready', session_id='late', url='https://late.invalid', session_deadline=time.time()+100))
-        self.assert_terminal_retained()
+        self.assert_access_closed_and_owner_retained()
 
     async def test_initialization_timeout_cancels_wait_but_keeps_uncertain_hardware(self):
         # Allow startup work before exercising cancellation of the hung call.
@@ -100,7 +100,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.starts, 1)
         self.assertTrue(client.start_cancelled)
         self.assertEqual(client.finishes, 0)
-        self.assert_terminal_retained()
+        self.assert_access_closed_and_owner_retained()
         self.assertEqual(self.store.hget(self.key, 'reconciliation_required'), '1')
         await self.run_processor(client)
         self.assertEqual(client.starts, 1)
@@ -111,7 +111,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         client = Client()
         await self.run_processor(client)
         self.assertEqual(client.starts, 0)
-        self.assert_terminal_retained()
+        self.assert_access_closed_and_owner_retained()
 
     async def test_zero_and_hung_status_end_session_and_release_only_after_cleanup(self):
         for status_delay in (0, 60):
@@ -125,14 +125,14 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(self.store.exists(self.owner))
                     self.assertEqual(self.store.hget(self.key, 'status'), 'finished')
                     self.assertGreater(self.store.ttl(self.key), 0)
-                    self.assertEqual(self.status(args=[self.p.reservation_id])[0], 'broken')
+                    self.assertEqual(self.status(args=[self.p.reservation_id])[:4], ['finished', None, None, None])
 
     async def test_cleanup_failure_after_deadline_preserves_assignment_and_epoch(self):
         self.claim(managed=True)
         client = Client(cleanup_result='invalid')
         await self.run_processor(client)
         self.assertEqual(client.finishes, 1)
-        self.assert_terminal_retained()
+        self.assert_access_closed_and_owner_retained()
         self.assertEqual(self.store.get('lde:resources:resource-1:recovery-epoch'), 'epoch-1')
         self.assertEqual(self.store.hget(self.key, 'reconciliation_required'), '1')
 
@@ -144,7 +144,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         await self.run_processor(client)
         self.assertEqual(client.starts, 0); self.assertEqual(client.finishes, 1)
         self.assertEqual(float(self.store.hget(self.key, 'session_deadline')), deadline)
-        self.assertEqual(self.status(args=[self.p.reservation_id])[0], 'broken')
+        self.assertEqual(self.status(args=[self.p.reservation_id])[:4], ['finished', None, None, None])
 
     async def test_status_expiry_covers_cleanup_and_rejects_corrupt_deadlines(self):
         self.claim()
@@ -152,11 +152,30 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
             for value in ('nan', 'inf', 'bad', '-inf', '0'):
                 with self.subTest(status=status, value=value):
                     self.store.hdel(self.key, 'deadline_expired')
-                    self.store.hset(self.key, mapping=dict(status=status, initialization_deadline=value, session_deadline=value))
-                    self.assert_terminal_retained()
+                    self.store.hset(self.key, mapping=dict(status=status, session_id='session', initialization_deadline=value, session_deadline=value))
+                    self.assert_access_closed_and_owner_retained()
         self.store.hdel(self.key, 'deadline_expired')
         self.store.hset(self.key, 'status', 'finished')
         self.assertEqual(self.status(args=[self.p.reservation_id])[0], 'finished')
+
+    async def test_session_deadline_never_masks_quarantine_or_interruption(self):
+        self.claim()
+        self.store.hset(self.key, mapping=dict(status='ready', session_id='session', session_deadline=time.time() - 1))
+        self.assert_access_closed_and_owner_retained('finishing')
+        # A late ready update must not restore access to the expired session.
+        self.store.hset(self.key, mapping=dict(status='ready', url='https://late.invalid', session_deadline=time.time() + 300))
+        self.assert_access_closed_and_owner_retained('finishing')
+        self.store.hset(self.key, 'reconciliation_required', '1')
+        self.assert_access_closed_and_owner_retained()
+        self.store.hdel(self.key, 'reconciliation_required')
+        self.store.hset(self.key, mapping=dict(status='finished', recovery_interrupted='1'))
+        self.assert_access_closed_and_owner_retained()
+
+    async def test_legacy_expiry_marker_without_session_deadline_stays_broken(self):
+        self.claim()
+        # Older status scripts labelled the fallback initialization deadline as a session deadline.
+        self.store.hset(self.key, mapping=dict(status='ready', session_id='session', deadline_expired='session_deadline'))
+        self.assert_access_closed_and_owner_retained()
 
     async def test_real_http_expiry_hides_session_while_cleanup_is_still_running(self):
         from aiohttp import web
@@ -184,12 +203,12 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                  patch.object(processor_module, 'is_mongo_active', return_value=False):
                 task = asyncio.create_task(self.p.process())
                 await asyncio.wait_for(entered_cleanup.wait(), 2)
-                self.assert_terminal_retained()
+                self.assert_access_closed_and_owner_retained('finishing')
                 self.assertFalse(task.done())
                 allow_cleanup.set()
                 await asyncio.wait_for(task, 2)
                 self.assertFalse(self.store.exists(self.owner))
-                self.assertEqual(self.status(args=[self.p.reservation_id])[0], 'broken')
+                self.assertEqual(self.status(args=[self.p.reservation_id])[:4], ['finished', None, None, None])
         finally:
             allow_cleanup.set()
             if task is not None and not task.done():

@@ -92,8 +92,10 @@ a coordinated cold upgrade already terminates old sessions.
 The worker bounds start and status waits independently of backend replies,
 including `should_finish=0`. Status polling also checks the persisted deadlines,
 so a worker lost after assignment cannot leave a user waiting forever. Expiry is
-latched in `deadline_expired` and reported as `broken`, without a session URL or
-backend session ID. A late ready response cannot revive the user session.
+latched in `deadline_expired` and hides the session URL and backend session ID.
+A known session that uses its time budget reports `finishing` until cleanup
+succeeds, then `finished`. Initialization timeouts, invalid deadlines and
+failed cleanup report `broken`. A late ready response cannot revive the user session.
 
 This marker does **not** release the hardware assignment or erase cleanup state.
 A live worker disposes a known backend session and releases ownership only after

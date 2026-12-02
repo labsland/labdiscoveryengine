@@ -102,7 +102,7 @@ class DeadlineReplication(unittest.TestCase):
                     self.assertEqual(message['data'], 'deadline-expired')
                 finally:
                     pubsub.close()
-                self.assertEqual(r.hget(key, 'deadline_expired'), 'session_deadline')
+                self.assertEqual(r.hget(key, 'deadline_expired'), 'initialization_deadline')
                 self.assertEqual(r.get(resource + ':assigned'), 'test')
 
                 # Redis must replay effects, never re-run TIME during AOF load.
@@ -110,7 +110,7 @@ class DeadlineReplication(unittest.TestCase):
                 self.start()
                 r = self.store
                 self.assertEqual(r.hget(key, 'initialization_deadline'), '1')
-                self.assertEqual(r.hget(key, 'deadline_expired'), 'session_deadline')
+                self.assertEqual(r.hget(key, 'deadline_expired'), 'initialization_deadline')
                 self.assertEqual(r.get(resource + ':assigned'), 'test')
                 self.assertEqual(r.ttl(key), -1)
                 r.hset(key, mapping={'status': 'ready', 'initialization_deadline': time.time() + 300,

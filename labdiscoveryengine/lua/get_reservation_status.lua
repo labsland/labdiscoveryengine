@@ -38,7 +38,10 @@ if not expired and status and status ~= 'finished' and status ~= 'broken' and st
         field = 'initialization_deadline'
     end
     local raw = redis.call('hget', reservation_key, field)
-    if not raw then raw = redis.call('hget', reservation_key, 'initialization_deadline') end
+    if not raw and field == 'session_deadline' then
+        field = 'initialization_deadline'
+        raw = redis.call('hget', reservation_key, field)
+    end
     if raw then
         local deadline = tonumber(raw)
         local now = redis.call('TIME')
@@ -51,8 +54,19 @@ if not expired and status and status ~= 'finished' and status ~= 'broken' and st
     end
 end
 if expired then
-    return {'broken', false, false, false, 'Session time limit reached; please reserve again',
-            redis.call('hget', reservation_key, 'resource') or false}
+    local resource = redis.call('hget', reservation_key, 'resource') or false
+    if expired == 'session_deadline' and redis.call('hexists', reservation_key, 'reconciliation_required') == 0 then
+        -- An expired, known session can finish normally. Never publish its URL again.
+        local deadline = tonumber(redis.call('hget', reservation_key, 'session_deadline'))
+        if deadline and deadline > 0 and deadline < math.huge and redis.call('hget', reservation_key, 'session_id') then
+            if status == 'finished' then
+                return {'finished', false, false, false, false, resource}
+            elseif status == 'ready' or status == 'finishing' or status == 'cancelling' then
+                return {'finishing', false, false, false, false, resource}
+            end
+        end
+    end
+    return {'broken', false, false, false, 'Session time limit reached; please reserve again', resource}
 end
 
 if status == "pending" or status == "queued" then
