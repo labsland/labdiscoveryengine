@@ -177,7 +177,14 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         self.store.hset(self.key, mapping=dict(status='ready', session_id='session', deadline_expired='session_deadline'))
         self.assert_access_closed_and_owner_retained()
 
-    async def test_real_http_expiry_hides_session_while_cleanup_is_still_running(self):
+    async def test_expiry_without_a_provider_session_id_stays_broken(self):
+        self.claim()
+        self.store.hset(self.key, mapping=dict(status='ready', session_deadline=time.time() - 1))
+        self.assert_access_closed_and_owner_retained()
+        self.store.hset(self.key, 'session_id', '')
+        self.assert_access_closed_and_owner_retained()
+
+    async def test_real_http_expiry_allows_rebooking_only_after_cleanup(self):
         from aiohttp import web
         entered_cleanup, allow_cleanup = asyncio.Event(), asyncio.Event()
         async def status(request):
@@ -203,12 +210,20 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                  patch.object(processor_module, 'is_mongo_active', return_value=False):
                 task = asyncio.create_task(self.p.process())
                 await asyncio.wait_for(entered_cleanup.wait(), 2)
+                second = self.request._replace(identifier='reservation-2', user_identifier='user-2')
+                enqueue = self.store.register_script((ROOT / 'labdiscoveryengine/lua/store_reservation.lua').read_text())
+                enqueue(args=[second.identifier, json.dumps(second.todict()), second.laboratory,
+                              second.priority, second.user_identifier, *second.resources])
                 self.assert_access_closed_and_owner_retained('finishing')
+                self.assertEqual(self.status(args=[second.identifier])[0], 'queued')
                 self.assertFalse(task.done())
                 allow_cleanup.set()
                 await asyncio.wait_for(task, 2)
                 self.assertFalse(self.store.exists(self.owner))
                 self.assertEqual(self.status(args=[self.p.reservation_id])[:4], ['finished', None, None, None])
+                self.assertEqual(self.assign(args=['resource-1']), second.identifier)
+                self.assertEqual(self.store.get(self.owner), second.identifier)
+                self.assertEqual(self.status(args=[self.p.reservation_id])[0], 'finished')
         finally:
             allow_cleanup.set()
             if task is not None and not task.done():

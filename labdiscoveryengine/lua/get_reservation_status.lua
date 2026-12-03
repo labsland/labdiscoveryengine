@@ -58,7 +58,8 @@ if expired then
     if expired == 'session_deadline' and redis.call('hexists', reservation_key, 'reconciliation_required') == 0 then
         -- An expired, known session can finish normally. Never publish its URL again.
         local deadline = tonumber(redis.call('hget', reservation_key, 'session_deadline'))
-        if deadline and deadline > 0 and deadline < math.huge and redis.call('hget', reservation_key, 'session_id') then
+        local session_id = redis.call('hget', reservation_key, 'session_id')
+        if deadline and deadline > 0 and deadline < math.huge and session_id and session_id ~= '' then
             if status == 'finished' then
                 return {'finished', false, false, false, false, resource}
             elseif status == 'ready' or status == 'finishing' or status == 'cancelling' then
