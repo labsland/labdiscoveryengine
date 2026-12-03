@@ -33,10 +33,11 @@ class MaintenanceRedis(unittest.TestCase):
         self.resource = 'board-1'; self.base = 'lde:resources:board-1'
     def tearDown(self):
         self.r.close(); self.proc.terminate(); self.proc.wait(timeout=5); self.tmp.cleanup()
-    def queue(self):
-        self.r.hset('lde:reservations:student', mapping={'status': 'pending', 'metadata': '{}'})
-        self.r.zadd(self.base + ':queues:priorities', {'1': 1})
-        self.r.rpush(self.base + ':queues:1', 'student')
+    def queue(self, resource=None, reservation='student'):
+        base = f'lde:resources:{resource}' if resource else self.base
+        self.r.hset(f'lde:reservations:{reservation}', mapping={'status': 'pending', 'metadata': '{}'})
+        self.r.zadd(base + ':queues:priorities', {'1': 1})
+        self.r.rpush(base + ':queues:1', reservation)
     def assign(self): return self.r.eval(ASSIGN, 0, self.resource)
     def test_acquire_persistent_separate_key(self):
         self.assertTrue(m.acquire(self.r, self.resource, self.owner))
@@ -97,5 +98,42 @@ class MaintenanceRedis(unittest.TestCase):
         for name, owner in [('bad:resource', self.owner), (self.resource, ''), (self.resource, '../owner')]:
             with self.assertRaises(ValueError): m.acquire(self.r, name, owner)
         self.assertEqual(self.r.dbsize(), 0)
+
+    def test_group_rejects_an_invalid_or_repeated_member_without_writing(self):
+        for resources in ([], (self.resource, self.resource), (self.resource, 'bad:resource')):
+            with self.subTest(resources=resources):
+                with self.assertRaises(ValueError):
+                    m.acquire_group(self.r, resources, self.owner)
+                self.assertEqual(self.r.dbsize(), 0)
+
+    def test_group_acquisition_preserves_a_busy_member_and_leaves_peers_unlocked(self):
+        colleague = 'board-2'
+        base = f'lde:resources:{colleague}'
+        for suffix in ('assigned', 'maintenance', 'recovery-hold', 'health-probe'):
+            with self.subTest(suffix=suffix):
+                key = f'{base}:{suffix}'
+                self.r.set(key, 'existing')
+                self.assertFalse(m.acquire_group(self.r, (self.resource, colleague), self.owner))
+                self.assertFalse(m.owned(self.r, self.resource, self.owner))
+                self.assertEqual(self.r.get(key), 'existing')
+                self.r.delete(key)
+        self.queue(colleague)
+        self.assertFalse(m.acquire_group(self.r, (self.resource, colleague), self.owner))
+        self.assertFalse(m.owned(self.r, self.resource, self.owner))
+        self.assertEqual(self.r.lrange(f'{base}:queues:1', 0, -1), ['student'])
+
+    def test_group_holds_only_its_members_and_releases_waiting_work(self):
+        selected = (self.resource, 'board-2')
+        self.assertTrue(m.acquire_group(self.r, selected, self.owner))
+        for resource in selected:
+            self.assertTrue(m.owned(self.r, resource, self.owner))
+            self.queue(resource, f'student-{resource}')
+            self.assertIsNone(self.r.eval(ASSIGN, 0, resource))
+        self.queue('board-3', 'student-unaffected')
+        self.assertEqual(self.r.eval(ASSIGN, 0, 'board-3'), 'student-unaffected')
+        for resource in selected:
+            self.assertFalse(m.release_verified(self.r, resource, 'b' * 32))
+            self.assertTrue(m.release_verified(self.r, resource, self.owner))
+            self.assertEqual(self.r.eval(ASSIGN, 0, resource), f'student-{resource}')
 
 if __name__ == '__main__': unittest.main()

@@ -9,15 +9,18 @@ import re
 
 
 ACQUIRE = """
-local base = KEYS[1]
-if redis.call('exists', base .. ':recovery-hold') == 1 then return 0 end
-if redis.call('exists', base .. ':maintenance') == 1 then return 0 end
-if redis.call('exists', base .. ':assigned') == 1 then return 0 end
-if redis.call('exists', base .. ':health-probe') == 1 then return 0 end
-for _, priority in ipairs(redis.call('zrange', base .. ':queues:priorities', 0, -1)) do
-    if redis.call('llen', base .. ':queues:' .. priority) > 0 then return 0 end
+for _, base in ipairs(KEYS) do
+    if redis.call('exists', base .. ':recovery-hold', base .. ':maintenance',
+                  base .. ':assigned', base .. ':health-probe') > 0 then
+        return 0
+    end
+    for _, priority in ipairs(redis.call('zrange', base .. ':queues:priorities', 0, -1)) do
+        if redis.call('llen', base .. ':queues:' .. priority) > 0 then return 0 end
+    end
 end
-redis.call('set', base .. ':maintenance', ARGV[1])
+for _, base in ipairs(KEYS) do
+    redis.call('set', base .. ':maintenance', ARGV[1])
+end
 return 1
 """
 
@@ -62,6 +65,20 @@ def _validate(resource, owner):
 def acquire(redis, resource, owner):
     """Atomically yield to any active reservation or already queued work."""
     return redis.eval(ACQUIRE, 1, _validate(resource, owner), owner) == 1
+
+
+def acquire_group(redis, resources, owner):
+    """Own all named idle resources in the same Redis transaction.
+
+    The caller must also prove backend idleness and persist recovery records
+    before taking the device offline.
+    """
+    if not isinstance(resources, (list, tuple)) or not resources:
+        raise ValueError('Nonempty list of exact resource identifiers required')
+    keys = [_validate(resource, owner) for resource in resources]
+    if len(set(keys)) != len(keys):
+        raise ValueError('Repeated resource identifier')
+    return redis.eval(ACQUIRE, len(keys), *keys, owner) == 1
 
 
 def owned(redis, resource, owner):
