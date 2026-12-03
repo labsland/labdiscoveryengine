@@ -26,7 +26,8 @@ class AdmissionContract(unittest.TestCase):
         for name, client in self.clients.items():
             client.info.return_value = {'run_id': self.adapter.gen['stores'][name]}
         self.urls = {name: 'redis://' + name for name in self.clients}
-        self.factory = Mock(side_effect=lambda url, **kw: self.clients[url.removeprefix('redis://')])
+        clients_by_url = {url: self.clients[name] for name, url in self.urls.items()}
+        self.factory = Mock(side_effect=lambda url, **kw: clients_by_url[url])
 
     def snapshot(self, resource='one'):
         return admission.snapshot(self.coordinator.path, self.urls, resource,
