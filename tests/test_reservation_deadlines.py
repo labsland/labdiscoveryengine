@@ -225,6 +225,35 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.cleanup()
 
+    async def test_trusted_rejection_retains_owner_and_pre_start_cancellation_preserves_backoff(self):
+        from labdiscoveryengine.scheduling.asyncio.client import LaboratoryStartRejected
+        from unittest.mock import AsyncMock
+
+        self.request = self.request._replace(server_initial_data={'lab.context': 'fixture'})
+        for managed in (True, False):
+            with self.subTest(managed=managed):
+                self.store.flushdb()
+                self.p = build_processor()
+                self.p.resource = self.p.resource._replace(recover_rejected_starts=True)
+                self.claim(managed=managed)
+                client = Client()
+                client.start = AsyncMock(side_effect=LaboratoryStartRejected())
+                await self.run_processor(client)
+                self.assert_access_closed_and_owner_retained()
+                self.assertEqual(self.store.hget(self.key, 'start_failure'), 'rejected')
+                self.assertIsNone(self.store.hget(self.key, 'rejection_run_id'))
+                self.store.flushdb()
+                self.p = build_processor()
+                self.claim(managed=managed)
+                counter = self.p.resource_keys.base() + ':rejected-start-count'
+                self.store.set(counter, 3)
+                self.store.hset(self.key, 'status', 'cancelling')
+                client = Client()
+                await self.run_processor(client)
+                self.assertEqual(client.starts, 0)
+                self.assertIsNone(self.store.get(self.owner))
+                self.assertEqual(self.store.get(counter), '3')
+
     async def test_rejected_then_recovered_and_rebooked_over_http(self):
         from aiohttp import web
         from types import SimpleNamespace
@@ -245,8 +274,11 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
             return web.json_response({'should_finish': -1} if request.method == 'GET' else {'message': 'Deleted'})
 
         async def probe(request):
-            return web.json_response({'success': True} if request.path == '/health'
-                                     else {'found': healthy, 'success': healthy})
+            if request.path == '/health':
+                if probe_mode == 'redirect':
+                    raise web.HTTPFound('/robot')
+                return web.json_response({'success': probe_mode != 'false'}, status=503 if probe_mode == '503' else 200)
+            return web.json_response({'found': healthy, 'success': healthy})
 
         app = web.Application()
         for prefix, verb in (('ldl', 'DELETE'), ('weblab', 'POST')):
@@ -266,7 +298,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(api=api, managed=managed):
                         self.store.flushdb()
                         requests.clear()
-                        rejected, healthy = True, True
+                        rejected, healthy, probe_mode = True, True, 'healthy'
                         self.p = build_processor()
                         self.p.resource = self.p.resource._replace(api=api, url=base_url,
                             recover_rejected_starts=True,
@@ -290,6 +322,25 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                             # Advance only the synthetic incident clock in this isolated store.
                             self.store.hset(self.key, mapping=dict(session_deadline=now-180,
                                                                   rejection_time=now-350))
+                            for probe_mode in ('503', 'false', 'redirect', 'refused'):
+                                ready = worker.resource.healthchecks[0]
+                                if probe_mode == 'refused':
+                                    import socket
+                                    # Bound without listening, so no unrelated listener can acquire this port.
+                                    sock = socket.socket()
+                                    sock.bind(('127.0.0.1', 0))
+                                    worker.resource.healthchecks[0] = JsonSuccessHealthcheck(
+                                        'ready', f'http://127.0.0.1:{sock.getsockname()[1]}/', idle_only=True)
+                                try:
+                                    self.store.hset(self.key, 'rejection_probe_ok_at', now-40)
+                                    await worker.check_robotchecker_health()
+                                    self.assertIsNone(self.store.hget(self.key, 'rejection_probe_ok_at'))
+                                    self.assert_access_closed_and_owner_retained()
+                                finally:
+                                    if probe_mode == 'refused':
+                                        worker.resource.healthchecks[0] = ready
+                                        sock.close()
+                            probe_mode = 'healthy'
                             await worker.check_robotchecker_health()
                             self.assertIsNotNone(self.store.hget(self.key, 'rejection_probe_ok_at'))
                             self.store.hset(self.key, 'rejection_probe_ok_at', now-40)

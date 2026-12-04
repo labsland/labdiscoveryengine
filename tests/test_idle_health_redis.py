@@ -229,6 +229,15 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
             await self.worker.check_robotchecker_health()
             self.assertEqual(await self.store.get(keys.assigned()), owner)
         self.assertIsNotNone(await self.store.hget(reservation, 'rejection_probe_ok_at'))
+        for age in (10, 125):
+            await self.store.hset(reservation, 'rejection_probe_ok_at', now-age)
+            await self.worker.check_robotchecker_health()
+            self.assertEqual(await self.store.get(keys.assigned()), owner)
+            sample = int(await self.store.hget(reservation, 'rejection_probe_ok_at'))
+            if age == 10:
+                self.assertEqual(sample, now-age)
+            else:
+                self.assertGreaterEqual(sample, now)
         await self.store.hset(reservation, 'rejection_probe_ok_at', now-35)
         await self.worker.check_robotchecker_health()
         self.assertIsNone(await self.store.get(keys.assigned()))
