@@ -207,6 +207,10 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                 for managed in (True, False):
                     for body, expected in (({'error': True}, 'rejected'),
                                            ({'success': False}, 'rejected'),
+                                           ({'error': True, 'session_id': 0}, 'uncertain'),
+                                           ({'success': False, 'url': ''}, 'uncertain'),
+                                           ({'error': True, 'success': 0}, 'uncertain'),
+                                           ({'error': False, 'success': False}, 'uncertain'),
                                            ({'url': 'https://lab.invalid'}, 'uncertain'),
                                            ({'session_id': 'native', 'url': '  '}, 'uncertain')):
                         with self.subTest(api=api, managed=managed, body=body):
@@ -222,6 +226,10 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                                 await self.p.process()  # A restarted worker preserves the diagnosis.
                             self.assert_access_closed_and_owner_retained()
                             self.assertEqual(self.store.hget(self.key, 'start_failure'), expected)
+                body = {'url': 'https://lab.invalid/session/0', 'session_id': 0}
+                with self.subTest(api=api, body=body), patch.object(client_module, 'lde_config', config):
+                    async with client_module.AbstractResourceClient.create(self.p.resource) as client:
+                        self.assertEqual(await client.start(self.request), (body['url'], '0'))
         finally:
             await server.cleanup()
 

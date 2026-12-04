@@ -79,9 +79,10 @@ class AbstractResourceClient:
             raise ValueError('Invalid laboratory start response')
         if result.get('error') or result.get('success', True) == False:
             # A laboratory may echo private context in its error. Never log it.
+            # Both libraries omit the session fields on rejection. Zero is a valid native ID.
             if (response.status == 200 and not response.history
-                    and (result.get('error') is True or result.get('success') is False)
-                    and result.get('success') is not True and not result.get('url') and not result.get('session_id')):
+                    and result.get('error', True) is True and result.get('success', False) is False
+                    and result.get('url') is None and result.get('session_id') is None):
                 raise LaboratoryStartRejected('Laboratory rejected session initialization')
             raise ValueError('Ambiguous laboratory start response')
         
