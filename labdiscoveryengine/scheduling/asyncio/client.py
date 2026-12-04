@@ -10,6 +10,10 @@ from labdiscoveryengine.scheduling.keys import ResourceKeys
 
 from labdiscoveryengine.utils import lde_config
 
+class LaboratoryStartRejected(Exception):
+    """The laboratory explicitly rejected the start. Cleanup is unconfirmed."""
+
+
 class AbstractResourceClient:
     """
     HTTP client wrapper for LabDiscoveryLib and WebLabLib (backwards compatibility) 
@@ -71,12 +75,16 @@ class AbstractResourceClient:
             response.raise_for_status()
             result: dict = await response.json()
         
+        if not isinstance(result, dict):
+            raise ValueError('Invalid laboratory start response')
         if result.get('error') or result.get('success', True) == False:
             # A laboratory may echo private context in its error. Never log it.
-            raise Exception('Laboratory rejected session initialization')
+            raise LaboratoryStartRejected('Laboratory rejected session initialization')
         
         url = result.get('url')
         ldl_session_id = result.get('session_id')
+        if not all(isinstance(value, str) and value.strip() for value in (url, ldl_session_id)):
+            raise ValueError('Laboratory start response missing URL or session ID')
         return url, ldl_session_id
     
     async def get_should_finish(self, session_id: str) -> int:

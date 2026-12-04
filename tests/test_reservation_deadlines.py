@@ -184,6 +184,47 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         self.store.hset(self.key, 'session_id', '')
         self.assert_access_closed_and_owner_retained()
 
+    async def test_rejected_and_incomplete_starts_retain_their_owner(self):
+        from aiohttp import web
+        from types import SimpleNamespace
+        from labdiscoveryengine.scheduling.asyncio import client as client_module
+
+        async def start(request):
+            return web.json_response(body)
+
+        app = web.Application()
+        for prefix in ('ldl', 'weblab'):
+            app.router.add_post('/' + prefix + '/sessions/', start)
+        server = web.AppRunner(app)
+        await server.setup()
+        try:
+            site = web.TCPSite(server, '127.0.0.1', 0)
+            await site.start()
+            base_url = 'http://127.0.0.1:' + str(server.addresses[0][1])
+            lab = SimpleNamespace(identifier=self.request.laboratory, category='test')
+            config = SimpleNamespace(laboratories={self.request.laboratory: lab})
+            for api in ('labdiscoverylib', 'weblablib'):
+                for managed in (True, False):
+                    for body, expected in (({'error': True}, 'rejected'),
+                                           ({'success': False}, 'rejected'),
+                                           ({'url': 'https://lab.invalid'}, 'uncertain'),
+                                           ({'session_id': 'native', 'url': '  '}, 'uncertain')):
+                        with self.subTest(api=api, managed=managed, body=body):
+                            self.store.flushdb()
+                            self.p = build_processor()
+                            self.p.resource = self.p.resource._replace(url=base_url, api=api)
+                            self.claim(timeout=5, managed=managed)
+                            with patch.object(client_module, 'lde_config', config), \
+                                 patch.object(processor_module, 'aioredis_store', self.connection), \
+                                 patch.object(scheduler_redis, 'maintenance_run_id', self.run_id), \
+                                 patch.object(processor_module, 'is_mongo_active', return_value=False):
+                                await self.p.process()
+                                await self.p.process()  # A restarted worker preserves the diagnosis.
+                            self.assert_access_closed_and_owner_retained()
+                            self.assertEqual(self.store.hget(self.key, 'start_failure'), expected)
+        finally:
+            await server.cleanup()
+
     async def test_real_http_expiry_allows_rebooking_only_after_cleanup(self):
         from aiohttp import web
         entered_cleanup, allow_cleanup = asyncio.Event(), asyncio.Event()

@@ -17,7 +17,9 @@ from labdiscoveryengine.utils import is_mongo_active
 logger = logging.getLogger(__name__)
 
 from labdiscoveryengine.data import Resource
-from labdiscoveryengine.scheduling.asyncio.client import AbstractResourceClient, LabDiscoveryLibResourceClient, WebLabLibResourceClient
+from labdiscoveryengine.scheduling.asyncio.client import (
+    AbstractResourceClient, LabDiscoveryLibResourceClient, LaboratoryStartRejected, WebLabLibResourceClient,
+)
 from labdiscoveryengine.scheduling.keys import ReservationKeys, ResourceKeys
 from labdiscoveryengine.scheduling.asyncio.redis import aioredis_store
 from labdiscoveryengine.scheduling.asyncio.mongodb import async_mongo
@@ -100,7 +102,7 @@ class ResourceReservationProcessor:
         await aioredis_store.hset(self.reservation_keys.base(), ReservationKeys.parameters.status, ReservationKeys.states.broken)
         await aioredis_store.publish(self.reservation_keys.channel(), ReservationKeys.states.broken)
 
-    async def fail_closed(self, reason: str):
+    async def fail_closed(self, reason: str, *, start_failure: Optional[str] = None):
         """
         Mark this reservation as broken without releasing the physical resource.
 
@@ -108,7 +110,10 @@ class ResourceReservationProcessor:
         could expose hardware that may still be restoring or running user code.
         """
         if self.recovery_managed:
-            await self.ownership('quarantine', reconciliation_required='1', status='broken')
+            fields = {'reconciliation_required': '1', 'status': 'broken'}
+            if start_failure:
+                fields['start_failure'] = start_failure
+            await self.ownership('quarantine', **fields)
             return
         logger.error(f"[{self.resource.identifier}] Reservation {self.reservation_id} failed closed: {reason}")
         # Also preserve an ownership marker created by an older worker that
@@ -116,6 +121,8 @@ class ResourceReservationProcessor:
         await aioredis_store.eval(
             "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('persist', KEYS[1]) end return 0",
             1, self.resource_keys.assigned(), self.reservation_id)
+        if start_failure:
+            await aioredis_store.hset(self.reservation_keys.base(), 'start_failure', start_failure)
         await aioredis_store.hset(self.reservation_keys.base(), 'reconciliation_required', '1')
         await aioredis_store.hset(self.reservation_keys.base(), ReservationKeys.parameters.status, ReservationKeys.states.broken)
         await aioredis_store.persist(self.reservation_keys.base())
@@ -295,9 +302,11 @@ class ResourceReservationProcessor:
             await self.ownership()
             remaining = await self.deadline_remaining('initialization_deadline')
             url, session_id = await asyncio.wait_for(self.client.start(reservation_request), timeout=remaining)
+        except LaboratoryStartRejected:
+            return await self.fail_closed('Laboratory rejected session initialization', start_failure='rejected')
         except Exception as err:
             logger.error(f"[{self.resource.identifier}] Error: failed to start reservation {self.reservation_id}: {err}", exc_info=True)
-            return await self.fail_closed("Laboratory start outcome is uncertain")
+            return await self.fail_closed("Laboratory start outcome is uncertain", start_failure="uncertain")
 
         logger.info(f"[{self.resource.identifier}] Successfully started reservation {self.reservation_id}: url {url} and session id {session_id}")
 
