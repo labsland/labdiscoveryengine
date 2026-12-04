@@ -2,6 +2,7 @@ import asyncio
 import ast
 import datetime
 import logging
+import math
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -120,6 +121,8 @@ class ResourceHealthchecksWorker:
         # Maintenance also excludes probing endpoints that can touch hardware.
         if await aioredis_store.exists(self.resource_keys.maintenance(), self.resource_keys.base() + ':recovery-hold'):
             return
+        if getattr(self.resource, 'recover_rejected_starts', False) and await self._check_rejected_owner():
+            return
         if idle_only:
             async with aioredis_store.pipeline() as pipeline:
                 try:
@@ -144,7 +147,68 @@ class ResourceHealthchecksWorker:
         else:
             await self.mark_as_unknown(message, source=source)
 
-    async def _collect_health(self):
+    async def _check_rejected_owner(self):
+        """Keep the original owner throughout the probe; release only that terminal attempt."""
+        base = self.resource_keys.base()
+        owner_key = self.resource_keys.assigned()
+        count_key = base + ':rejected-start-count'
+        async with aioredis_store.pipeline() as pipe:
+            try:
+                await pipe.watch(owner_key, count_key, self.resource_keys.maintenance(),
+                                 base + ':recovery-hold', base + ':recovery-epoch', 'lde:running')
+                owner = await pipe.get(owner_key)
+                if not owner:
+                    return False
+                reservation = 'lde:reservations:' + owner
+                await pipe.watch(reservation)
+                fields = await pipe.hgetall(reservation)
+                if fields.get('start_failure') != 'rejected' or not fields.get('rejection_run_id'):
+                    return False
+                if (fields.get('status') != 'broken' or fields.get('reconciliation_required') != '1'
+                        or fields.get('start_attempted') != '1' or fields.get('session_id') or fields.get('url')
+                        or fields.get('recovery_interrupted') or fields.get('deadline_expired')
+                        or await pipe.exists(self.resource_keys.maintenance(), base + ':recovery-hold')):
+                    return False
+                epoch = await pipe.get(base + ':recovery-epoch')
+                if epoch != fields.get('recovery_epoch') or (epoch and await pipe.get('lde:running') != 'true'):
+                    return False
+                if (await pipe.info('server'))['run_id'] != fields['rejection_run_id']:
+                    return False
+                count = int(await pipe.get(count_key) or 0)
+                cooldown = (300, 900, 1800, 21600)[min(count, 3)]
+                deadline = float(fields.get('session_deadline', 'nan'))
+                if not math.isfinite(deadline) or not fields.get('rejection_time'):
+                    return True
+                now, _ = await pipe.time()
+                if now < max(deadline + 120, int(fields['rejection_time']) + cooldown):
+                    return True
+                status, message, source = await self._collect_health(require_all=True)
+                first_ok = int(fields.get('rejection_probe_ok_at', 0))
+                # Never combine an old success with a probe after a long interruption.
+                release = status == ResourceHealth.states.healthy and 30 <= now - first_ok <= 120 and first_ok > 0
+                pipe.multi()
+                pipe.hset(self.resource_keys.health(), mapping=self._health_mapping(status, message, source))
+                if status != ResourceHealth.states.healthy:
+                    pipe.hdel(reservation, 'rejection_probe_ok_at')
+                elif not first_ok or now - first_ok > 120 or now < first_ok:
+                    pipe.hset(reservation, 'rejection_probe_ok_at', now)
+                if release:
+                    pipe.delete(owner_key)
+                    pipe.incr(count_key)
+                    pipe.hdel(reservation, 'reconciliation_required')
+                    pipe.expire(reservation, 3600)
+                    pipe.expire(reservation + ':resources', 3600)
+                    pipe.expire('lde:external-request:' + owner, 604800)
+                    pipe.publish(self.resource_keys.channel(), 'rejected-start-recovered')
+                await pipe.execute()
+                if release:
+                    logger.info('[%s] Reopened after rejected reservation %s and a successful probe',
+                                self.resource_name, owner)
+            except WatchError:
+                pass  # The observed ownership/maintenance state changed during the probe.
+        return True
+
+    async def _collect_health(self, require_all=False):
         robotchecker_healthchecks = [
             healthcheck
             for healthcheck in self.resource.healthchecks
@@ -171,7 +235,9 @@ class ResourceHealthchecksWorker:
             )
             return ResourceHealth.states.broken, message, source
 
-        if any(state.status == ResourceHealth.states.healthy for state in states):
+        healthy = [state.status == ResourceHealth.states.healthy for state in states]
+        passes = all(healthy) if require_all else any(healthy)
+        if passes:
             return ResourceHealth.states.healthy, None, source
 
         messages = [state.message for state in states if state.message]

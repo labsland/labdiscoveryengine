@@ -19,6 +19,9 @@ if redis.call('GET',KEYS[1] .. ':assigned') ~= ARGV[3] or
    redis.call('HEXISTS',KEYS[2],'recovery_interrupted') == 1 then return 0 end
 if ARGV[4] == 'claim' and redis.call('HSETNX',KEYS[2],'start_attempted','1') == 0 then return -1 end
 if ARGV[4] == 'release' then
+ if redis.call('hget',KEYS[2],'status') == 'finished' and redis.call('hexists',KEYS[2],'session_id') == 1 then
+  redis.call('DEL',KEYS[1] .. ':rejected-start-count')
+ end
  redis.call('DEL',KEYS[1] .. ':assigned')
  redis.call('EXPIRE',KEYS[2],3600)
  redis.call('EXPIRE',KEYS[2] .. ':resources',3600)
@@ -34,5 +37,16 @@ for i=5,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
 if #ARGV > 4 then
  redis.call('PUBLISH',KEYS[3],redis.call('HGET',KEYS[2],'status') or 'changed')
 end
+return 1
+"""
+
+# Preserve the hold and original evidence only while this processor still owns it.
+QUARANTINE_OWNER = """
+if redis.call('get',KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('persist',KEYS[1])
+redis.call('persist',KEYS[2])
+redis.call('persist','lde:external-request:' .. ARGV[1])
+redis.call('hset',KEYS[2],unpack(ARGV,2))
+redis.call('publish',KEYS[3],'broken')
 return 1
 """

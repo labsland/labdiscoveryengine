@@ -225,6 +225,101 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.cleanup()
 
+    async def test_rejected_then_recovered_and_rebooked_over_http(self):
+        from aiohttp import web
+        from types import SimpleNamespace
+        from labdiscoveryengine.data import JsonSuccessHealthcheck, RobotcheckerHealthcheck
+        from labdiscoveryengine.scheduling.asyncio import client as client_module, healthcheck_worker as checks
+
+        requests = []
+        rejected = True
+        healthy = True
+        async def start(request):
+            requests.append(('start', request.path))
+            if rejected:
+                return web.json_response({'error': True})
+            return web.json_response({'url': 'https://example.invalid/student', 'session_id': 'native'})
+
+        async def session(request):
+            requests.append((request.method, request.path))
+            return web.json_response({'should_finish': -1} if request.method == 'GET' else {'message': 'Deleted'})
+
+        async def probe(request):
+            return web.json_response({'success': True} if request.path == '/health'
+                                     else {'found': healthy, 'success': healthy})
+
+        app = web.Application()
+        for prefix, verb in (('ldl', 'DELETE'), ('weblab', 'POST')):
+            app.router.add_post('/' + prefix + '/sessions/', start)
+            app.router.add_get('/' + prefix + '/sessions/native/status', session)
+            app.router.add_route(verb, '/' + prefix + '/sessions/native', session)
+        app.router.add_get('/health', probe)
+        app.router.add_get('/robot', probe)
+        server = web.AppRunner(app)
+        await server.setup()
+        try:
+            site = web.TCPSite(server, '127.0.0.1', 0)
+            await site.start()
+            base_url = 'http://127.0.0.1:' + str(server.addresses[0][1])
+            for api in ('weblablib', 'labdiscoverylib'):
+                for managed in (True, False):
+                    with self.subTest(api=api, managed=managed):
+                        self.store.flushdb()
+                        requests.clear()
+                        rejected, healthy = True, True
+                        self.p = build_processor()
+                        self.p.resource = self.p.resource._replace(api=api, url=base_url,
+                            recover_rejected_starts=True,
+                            healthchecks=[JsonSuccessHealthcheck('ready', base_url+'/health', idle_only=True),
+                                          RobotcheckerHealthcheck('robot', base_url+'/robot')])
+                        lab = SimpleNamespace(identifier=self.request.laboratory, category='test')
+                        config = SimpleNamespace(laboratories={self.request.laboratory: lab},
+                                                 resources={'resource-1': self.p.resource})
+                        self.claim(timeout=5, managed=managed)
+                        with patch.object(client_module, 'lde_config', config), patch.object(checks, 'lde_config', config), \
+                             patch.object(processor_module, 'aioredis_store', self.connection), \
+                             patch.object(checks, 'aioredis_store', self.connection), \
+                             patch.object(scheduler_redis, 'maintenance_run_id', self.run_id), \
+                             patch.object(processor_module, 'is_mongo_active', return_value=False):
+                            await self.p.process()
+                            self.assert_access_closed_and_owner_retained()
+                            self.assertEqual(self.store.hget(self.key, 'start_failure'), 'rejected')
+                            self.assertEqual(self.store.hget(self.key, 'rejection_run_id'), self.run_id)
+                            worker = checks.ResourceHealthchecksWorker('resource-1')
+                            now = int(time.time())
+                            # Advance only the synthetic incident clock in this isolated store.
+                            self.store.hset(self.key, mapping=dict(session_deadline=now-180,
+                                                                  rejection_time=now-350))
+                            await worker.check_robotchecker_health()
+                            self.assertIsNotNone(self.store.hget(self.key, 'rejection_probe_ok_at'))
+                            self.store.hset(self.key, 'rejection_probe_ok_at', now-40)
+                            healthy = False
+                            await worker.check_robotchecker_health()
+                            self.assertIsNone(self.store.hget(self.key, 'rejection_probe_ok_at'))
+                            self.assert_access_closed_and_owner_retained()
+                            healthy = True
+                            await worker.check_robotchecker_health()
+                            self.store.hset(self.key, 'rejection_probe_ok_at', now-40)
+                            await worker.check_robotchecker_health()
+                            self.assertEqual(self.store.hget(self.key, 'status'), 'broken')
+                            self.assertIsNone(self.store.get(self.owner))
+                            rejected = False
+                            next_request = self.request._replace(identifier='next-student', max_time=15)
+                            enqueue = self.store.register_script((ROOT / 'labdiscoveryengine/lua/store_reservation.lua').read_text())
+                            enqueue(args=[next_request.identifier, json.dumps(next_request.todict()), next_request.laboratory,
+                                          next_request.priority, next_request.user_identifier, *next_request.resources])
+                            self.assertEqual(self.assign(args=['resource-1', self.run_id if managed else '',
+                                                               'epoch-1' if managed else '', 5]), 'next-student')
+                            next_processor = processor_module.ResourceReservationProcessor(self.p.resource, 'next-student')
+                            next_processor.recovery_managed = managed
+                            await next_processor.process()
+                            self.assertEqual(self.store.hget('lde:reservations:next-student', 'status'), 'finished')
+                            self.assertIsNone(self.store.get(self.owner))
+                            self.assertIsNone(self.store.get('lde:resources:resource-1:rejected-start-count'))
+                            self.assertEqual([kind for kind, _ in requests].count('start'), 2)
+        finally:
+            await server.cleanup()
+
     async def test_real_http_expiry_allows_rebooking_only_after_cleanup(self):
         from aiohttp import web
         entered_cleanup, allow_cleanup = asyncio.Event(), asyncio.Event()

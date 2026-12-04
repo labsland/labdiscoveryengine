@@ -195,3 +195,101 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
             resume.set();await asyncio.wait_for(task,3)
         self.worker._collect_health.assert_not_called()
         self.assertTrue(__import__('pathlib').Path(self.folder.name,'board-1.probe').exists())
+
+    async def test_only_a_fresh_complete_probe_can_release_an_explicit_rejection(self):
+        import time
+        keys = self.worker.resource_keys
+        self.worker.resource.recover_rejected_starts = True
+        owner = 'failed-reservation'
+        reservation = 'lde:reservations:' + owner
+        run_id = (await self.store.info('server'))['run_id']
+        now = int(time.time())
+        await self.store.set(keys.assigned(), owner)
+        await self.store.hset(reservation, mapping=dict(status='broken', reconciliation_required='1',
+                    start_attempted='1', rejection_run_id=run_id, rejection_time=now,
+                    session_deadline=now-180, start_failure='rejected'))
+        self.worker._collect_health = AsyncMock(return_value=('healthy', None, 'configured-checks'))
+        await self.worker.check_robotchecker_health()
+        self.worker._collect_health.assert_not_awaited()
+        await self.store.hset(reservation, 'rejection_time', now-400)
+        for field, value in [('start_failure', 'uncertain'), ('recovery_interrupted', '1'),
+                             ('session_id', 'native'), ('status', 'ready'), ('deadline_expired', '1'),
+                             ('rejection_run_id', 'old-store')]:
+            before = await self.store.hget(reservation, field)
+            await self.store.hset(reservation, field, value)
+            await self.worker.check_robotchecker_health()
+            self.assertEqual(await self.store.get(keys.assigned()), owner)
+            if before is None:
+                await self.store.hdel(reservation, field)
+            else:
+                await self.store.hset(reservation, field, before)
+        self.worker._collect_health.assert_not_awaited()
+        for result in ('broken', 'unknown', 'healthy'):
+            self.worker._collect_health.return_value = (result, None, 'configured-checks')
+            await self.worker.check_robotchecker_health()
+            self.assertEqual(await self.store.get(keys.assigned()), owner)
+        self.assertIsNotNone(await self.store.hget(reservation, 'rejection_probe_ok_at'))
+        await self.store.hset(reservation, 'rejection_probe_ok_at', now-35)
+        await self.worker.check_robotchecker_health()
+        self.assertIsNone(await self.store.get(keys.assigned()))
+        self.assertEqual(await self.store.hget(reservation, 'status'), 'broken')
+        self.assertGreater(await self.store.ttl(reservation), 0)
+        self.assertEqual(await self.store.get(keys.base() + ':rejected-start-count'), '1')
+
+    async def test_ownership_change_or_maintenance_during_recovery_discards_probe(self):
+        keys = self.worker.resource_keys
+        self.worker.resource.recover_rejected_starts = True
+        owner = 'failed-reservation'
+        await self.store.hset('lde:reservations:' + owner, mapping=dict(status='broken',
+            start_attempted='1', start_failure='rejected', reconciliation_required='1',
+            rejection_run_id=(await self.store.info('server'))['run_id'], rejection_time=1, session_deadline=2))
+        for kind in ('maintenance', 'new-owner'):
+            await self.store.set(keys.assigned(), owner)
+            async def probe(require_all):
+                self.assertTrue(require_all)
+                if kind == 'maintenance':
+                    await self.store.set(keys.maintenance(), 'operator')
+                else:
+                    await self.store.set(keys.assigned(), 'new-owner')
+                return 'healthy', None, 'configured-checks'
+            self.worker._collect_health = probe
+            await self.worker.check_robotchecker_health()
+            self.assertEqual(await self.store.get(keys.assigned()), owner if kind == 'maintenance' else 'new-owner')
+            await self.store.delete(keys.maintenance())
+
+    async def test_cooldown_increases_and_managed_epoch_must_still_match(self):
+        import time
+        keys = self.worker.resource_keys
+        self.worker.resource.recover_rejected_starts = True
+        owner = 'rejected'
+        record = 'lde:reservations:' + owner
+        base = keys.base()
+        now = int(time.time())
+        await self.store.set(keys.assigned(), owner)
+        await self.store.set(base + ':recovery-epoch', 'generation-a')
+        await self.store.set('lde:running', 'true')
+        await self.store.hset(record, mapping=dict(status='broken', reconciliation_required='1',
+                    start_attempted='1', rejection_run_id=(await self.store.info('server'))['run_id'],
+                    session_deadline=now-300, start_failure='rejected', recovery_epoch='generation-a'))
+        self.worker._collect_health = AsyncMock(return_value=('broken', 'still failing', 'configured-checks'))
+        for count, cooldown in enumerate([300, 900, 1800, 21600, 21600]):
+            await self.store.set(base + ':rejected-start-count', count)
+            await self.store.hset(record, 'rejection_time', now-cooldown+5)
+            self.worker._collect_health.reset_mock()
+            await self.worker.check_robotchecker_health()
+            self.worker._collect_health.assert_not_awaited()
+            await self.store.hset(record, 'rejection_time', now-cooldown-1)
+            await self.worker.check_robotchecker_health()
+            self.worker._collect_health.assert_awaited_once_with(require_all=True)
+        for key, value in [(base + ':recovery-epoch', 'generation-b'), ('lde:running', 'false'),
+                           (base + ':recovery-hold', 'operator')]:
+            before = await self.store.get(key)
+            await self.store.set(key, value)
+            self.worker._collect_health.reset_mock()
+            await self.worker.check_robotchecker_health()
+            self.worker._collect_health.assert_not_awaited()
+            self.assertEqual(await self.store.get(keys.assigned()), owner)
+            if before is None:
+                await self.store.delete(key)
+            else:
+                await self.store.set(key, before)

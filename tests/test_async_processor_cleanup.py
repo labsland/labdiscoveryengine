@@ -77,6 +77,10 @@ class FakeAsyncRedis:
         key, owner = args[0], args[count]
         value = self.values.get(key)
         if value == owner or value == {'reservation_id': owner}:
+            if script == processor_module.QUARANTINE_OWNER:
+                fields = args[count+1:]
+                self.values.setdefault(args[1], {}).update(zip(fields[::2], fields[1::2]))
+                return 1
             if "'persist'" in script:
                 return 1
             return await self.delete(key)

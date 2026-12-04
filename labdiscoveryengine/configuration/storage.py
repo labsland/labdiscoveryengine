@@ -212,6 +212,11 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     if not isinstance(resource_feature, str):
                         raise InvalidConfigurationValueError(f"Resource {resource_identifier} has an invalid feature (must be str): {resource_feature}")
 
+                recover_rejected = resource_data.get('recover_rejected_starts', False)
+                if not isinstance(recover_rejected, bool):
+                    raise InvalidConfigurationValueError('recover_rejected_starts must be boolean')
+                if recover_rejected and not any(isinstance(c, JsonSuccessHealthcheck) for c in resource_healthchecks):
+                    raise InvalidConfigurationValueError(f'{resource_identifier}: recovery requires a passive json-success probe')
                 configuration.resources[resource_identifier] = Resource(
                     identifier=resource_identifier,
                     url=resource_url,
@@ -220,6 +225,7 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     features=resource_features,
                     healthchecks=resource_healthchecks,
                     cameras=resource_cameras,
+                    recover_rejected_starts=recover_rejected,
                     api=resource_api
                 )
                 
