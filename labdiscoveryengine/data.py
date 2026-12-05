@@ -86,6 +86,13 @@ class ImageCamera(Camera):
         self.identifier = identifier
         self.url = url
 
+class ExpiredSessionRecovery(NamedTuple):
+    grace_seconds: Optional[int]
+    checker_laboratory: Optional[str] = None
+    readiness: Optional[JsonSuccessHealthcheck] = None
+    checker: Optional[RobotcheckerHealthcheck] = None
+
+
 class Resource(NamedTuple):
     """
     A laboratory si composed of one or multiple resources. A resource represents only
@@ -103,6 +110,7 @@ class Resource(NamedTuple):
     # Also acceptable: weblablib-v1.0
     api: str = "labdiscoverylib-v1.0"
     recover_rejected_starts: bool = False
+    expired_session_recovery: Optional[ExpiredSessionRecovery] = None
 
 
 class Laboratory(NamedTuple):

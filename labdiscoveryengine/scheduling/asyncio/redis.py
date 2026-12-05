@@ -127,6 +127,10 @@ class AsyncLuaScripts:
         Stores a reservation in the redis database in a single transaction
         """
         epoch = ''
+        from labdiscoveryengine.utils import lde_config
+        resource = lde_config.resources.get(resource_name)
+        expiry = getattr(resource, 'expired_session_recovery', None)
+        checker = expiry.checker_laboratory if expiry is not None and expiry.grace_seconds is not None else ''
         recovery_file = current_app.config.get('LAB_RECOVERY_STATE_FILE')
         if recovery_file:
             import json
@@ -139,6 +143,7 @@ class AsyncLuaScripts:
             epoch = item['epoch']
         return await self._run_lua_script(ScriptNames.assign_reservation_to_resource,
                                          args=[resource_name, maintenance_run_id, epoch,
-                                               current_app.config.get('RESERVATION_INITIALIZATION_TIMEOUT', 300)])
+                                               current_app.config.get('RESERVATION_INITIALIZATION_TIMEOUT', 300),
+                                               checker])
 
 async_lua_scripts = AsyncLuaScripts()

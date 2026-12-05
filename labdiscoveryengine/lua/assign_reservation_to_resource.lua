@@ -41,8 +41,17 @@ if redis.call("exists", "lde:resources:" .. resource .. ":assigned") == 1 or
 end
 
 -- Recovery is independent of maintenance: neither mechanism may clear the other.
-if redis.call('exists', 'lde:resources:' .. resource .. ':recovery-hold') == 1 then
-    return false
+local resource_key = 'lde:resources:' .. resource
+local hold = redis.call('get', resource_key .. ':recovery-hold')
+local checker_laboratory = false
+if hold then
+    if hold ~= 'expired-session-checker' or (ARGV[3] and ARGV[3] ~= '') or
+       redis.call('exists', resource_key .. ':recovery-epoch') == 1 then return false end
+    local gate = resource_key .. ':expired-session-checker'
+    local run_id = string.match(redis.call('INFO', 'server'), 'run_id:(%x+)')
+    if redis.call('hget', gate, 'run_id') ~= run_id then return false end
+    checker_laboratory = redis.call('hget', gate, 'laboratory')
+    if not checker_laboratory or checker_laboratory ~= ARGV[5] then return false end
 end
 if redis.call('exists','lde:resources:' .. resource .. ':recovery-epoch') == 1 and
    (not ARGV[3] or ARGV[3] == '') then return false end
@@ -56,10 +65,48 @@ local reservation_id = false
 
 local priorities = redis.call("zrange", "lde:resources:" .. resource .. ":queues:priorities", 0, -1)
 
+local function claim(id)
+    local key = "lde:reservations:" .. id
+    local status = redis.call("hget", key, "status")
+    local metadata = redis.call("hget", key, "metadata")
+    -- Shared queues can outlive individual requests. Never recreate an
+    -- expired hash or claim hardware for a terminal/unowned stale entry.
+    if not metadata or (status ~= "pending" and status ~= "queued" and status ~= "cancelling") then
+        return false
+    end
+    if redis.call("hsetnx", key, ":assigned", 1) == 0 then
+        return false
+    end
+    -- Claim and retention are one atomic operation. The existing
+    -- one-hour queue deadline must not expire an owned session.
+    local now = redis.call('TIME')
+    redis.call('hset', key, 'initialization_deadline',
+        tonumber(now[1]) + tonumber(now[2]) / 1000000 + initialization_timeout)
+    redis.call("persist", key)
+    redis.call("persist", key .. ":resources")
+    redis.call("persist", "lde:external-request:" .. id)
+    return true
+end
+
+if checker_laboratory then
+    -- Preserve student queue entries and use the same atomic claim for the checker.
+    for _, priority in ipairs(priorities) do
+        local queue = resource_key .. ':queues:' .. priority
+        for _, id in ipairs(redis.call('lrange', queue, 0, -1)) do
+            if redis.call('hget', 'lde:reservations:' .. id, 'laboratory') == checker_laboratory and claim(id) then
+                redis.call('lrem', queue, 1, id)
+                redis.call('set', resource_key .. ':assigned', id)
+                return id
+            end
+        end
+    end
+    return false
+end
+
 -- we go queue by queue looking for tasks to do
 for _, priority in ipairs(priorities) do
-    local assigned = 0
-    while assigned == 0 do
+    local assigned = false
+    while not assigned do
         reservation_id = redis.call("lpop", "lde:resources:" .. resource .. ":queues:" .. priority)
         if reservation_id == false then
             -- There was no pending reservation. Do not continue
@@ -67,31 +114,14 @@ for _, priority in ipairs(priorities) do
             break
         end
 
-        local key = "lde:reservations:" .. reservation_id
-        local status = redis.call("hget", key, "status")
-        local metadata = redis.call("hget", key, "metadata")
-        -- Shared queues can outlive individual requests. Never recreate an
-        -- expired hash or claim hardware for a terminal/unowned stale entry.
-        if metadata and (status == "pending" or status == "queued" or status == "cancelling") then
-            assigned = redis.call("hsetnx", key, ":assigned", 1)
-            if assigned ~= 0 then
-                -- Claim and retention are one atomic operation. The existing
-                -- one-hour queue deadline must not expire an owned session.
-                local now = redis.call('TIME')
-                redis.call('hset', key, 'initialization_deadline',
-                    tonumber(now[1]) + tonumber(now[2]) / 1000000 + initialization_timeout)
-                redis.call("persist", key)
-                redis.call("persist", key .. ":resources")
-                redis.call("persist", "lde:external-request:" .. reservation_id)
-            end
-        end
-        if assigned ~= 0 then -- It was previously assigned in another queue
+        assigned = claim(reservation_id)
+        if assigned then -- It was previously assigned in another queue
             -- but if it did not exist, it means that no other resource was assigned to this reservation and we will use this one
             break
         end
     end
 
-    if assigned ~= 0 then
+    if assigned then
         -- we got one assigned, stop checking other queues
         break
     end

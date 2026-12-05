@@ -112,6 +112,10 @@ class ResourceHealthchecksWorker:
             return result
 
     async def _check_robotchecker_health(self):
+        policy = getattr(self.resource, 'expired_session_recovery', None)
+        if policy is not None and policy.grace_seconds is not None:
+            from labdiscoveryengine.scheduling.asyncio.expired_session import check_expired_session
+            await check_expired_session(self)
         # Some readiness endpoints deliberately fail during an owned session's
         # cleanup. Opt-in deployments must not cache that transient failure as
         # idle hardware health. WATCH detects even an acquire/release cycle that
@@ -243,7 +247,7 @@ class ResourceHealthchecksWorker:
         messages = [state.message for state in states if state.message]
         return ResourceHealth.states.unknown, "; ".join(messages) or None, source
 
-    async def _run_json_success_healthcheck(self, healthcheck):
+    async def _run_json_success_healthcheck(self, healthcheck, *, require_idle=False):
         # Explicit opt-in: do not reinterpret existing generic HTTP camera/debug
         # links as scheduler gates. Only passive JSON status endpoints belong here.
         healthy = False
@@ -253,6 +257,8 @@ class ResourceHealthchecksWorker:
                     if response.status == 200:
                         payload = await response.json()
                         healthy = isinstance(payload, dict) and payload.get('success') is True
+                        if healthy and require_idle:
+                            healthy = payload.get('idle') is True
         except Exception:
             self._probe_transport_uncertain = True
         return ResourceHealth(resource=self.resource_name,

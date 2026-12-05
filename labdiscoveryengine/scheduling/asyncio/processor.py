@@ -300,6 +300,11 @@ class ResourceReservationProcessor:
             if self.resource.recover_rejected_starts and not reservation_request.server_initial_data:
                 # A Redis restart must invalidate permission to release this board.
                 run_id = (await aioredis_store.info('server'))['run_id']
+            expiry = getattr(self.resource, 'expired_session_recovery', None)
+            if (expiry is not None and expiry.grace_seconds is not None and not self.recovery_managed
+                    and not reservation_request.server_initial_data):
+                epoch = (await aioredis_store.info('server'))['run_id']
+                await aioredis_store.hset(self.reservation_keys.base(), 'hold_expiry_run_id', epoch)
             url, session_id = await asyncio.wait_for(self.client.start(reservation_request), timeout=remaining)
         except LaboratoryStartRejected:
             return await self.fail_closed('Laboratory rejected session initialization', start_failure='rejected',
@@ -473,9 +478,15 @@ class ResourceReservationProcessor:
             "redis.call('expire', KEYS[2], 3600); redis.call('expire', KEYS[3], 3600); "
             "redis.call('expire', KEYS[4], 604800); "
             "if redis.call('hget', KEYS[2], 'status') == 'finished' and redis.call('hexists', KEYS[2], 'session_id') == 1 then redis.call('del', KEYS[5]) end "
+            "if redis.call('get', KEYS[6]) == 'expired-session-checker' and "
+            "redis.call('hget', KEYS[2], 'status') == 'finished' and "
+            "redis.call('hexists', KEYS[2], 'session_id') == 1 and "
+            "redis.call('hget', KEYS[2], 'laboratory') == redis.call('hget', KEYS[7], 'laboratory') then "
+            "redis.call('hset', KEYS[7], 'completed', ARGV[1]) end "
             "return redis.call('del', KEYS[1]) end return 0",
-            5, self.resource_keys.assigned(), self.reservation_keys.base(),
+            7, self.resource_keys.assigned(), self.reservation_keys.base(),
             self.reservation_keys.base() + ':resources',
             'lde:external-request:' + self.reservation_id, self.resource_keys.base() + ':rejected-start-count',
+            self.resource_keys.base() + ':recovery-hold', self.resource_keys.base() + ':expired-session-checker',
             self.reservation_id)
         logger.info(f"[{self.resource.identifier}] Reservation {self.reservation_id} deassigned")

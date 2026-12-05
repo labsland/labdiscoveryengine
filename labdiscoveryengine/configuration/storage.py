@@ -15,7 +15,33 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 from labdiscoveryengine.configuration.exc import ConfigurationDirectoryNotFoundError, ConfigurationFileNotFoundError, InvalidConfigurationFoundError, InvalidConfigurationValueError, InvalidLaboratoryConfigurationError, InvalidUsernameConfigurationError
 
-from ..data import Administrator, Camera, ExternalUser, Healthcheck, HttpHealthcheck, ImageCamera, Laboratory, Resource, RobotcheckerHealthcheck, JsonSuccessHealthcheck
+from ..data import Administrator, Camera, ExpiredSessionRecovery, ExternalUser, Healthcheck, HttpHealthcheck, ImageCamera, Laboratory, Resource, RobotcheckerHealthcheck, JsonSuccessHealthcheck
+
+
+def _expired_session_recovery(resource_identifier, resource_data, healthchecks):
+    if 'expired_session_recovery' not in resource_data:
+        return None
+    settings = resource_data['expired_session_recovery']
+    if not isinstance(settings, dict):
+        raise InvalidConfigurationValueError('expired_session_recovery must be a mapping')
+    grace = settings.get('grace_seconds', 600)
+    if (grace == 'infinite' and set(settings) == {'grace_seconds'}
+            and not resource_data.get('recover_rejected_starts')):
+        return ExpiredSessionRecovery(None)
+    if type(grace) is not int or grace < 0:
+        raise InvalidConfigurationValueError('grace_seconds must be a nonnegative integer or infinite')
+    if (set(settings) - {'grace_seconds', 'checker_laboratory', 'readiness_check', 'checker_check'}
+            or resource_data.get('recover_rejected_starts')):
+        raise InvalidConfigurationValueError(f'{resource_identifier}: incompatible expired session recovery settings')
+    laboratory = settings.get('checker_laboratory')
+    checks = {check.identifier: check for check in healthchecks}
+    readiness = checks.get(settings.get('readiness_check'))
+    checker = checks.get(settings.get('checker_check'))
+    if (not isinstance(laboratory, str) or not laboratory
+            or not isinstance(readiness, JsonSuccessHealthcheck) or not readiness.idle_only
+            or not isinstance(checker, RobotcheckerHealthcheck)):
+        raise InvalidConfigurationValueError(f'{resource_identifier}: recovery requires a checker laboratory, idle readiness and robot checker')
+    return ExpiredSessionRecovery(grace, laboratory, readiness, checker)
 
 
 # Define a custom representer for OrderedDict
@@ -226,6 +252,8 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     healthchecks=resource_healthchecks,
                     cameras=resource_cameras,
                     recover_rejected_starts=recover_rejected,
+                    expired_session_recovery=_expired_session_recovery(
+                        resource_identifier, resource_data, resource_healthchecks),
                     api=resource_api
                 )
                 
@@ -326,6 +354,17 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
         except Exception as err:
             raise InvalidConfigurationValueError(f"Invalid credentials in file {configuration_files[ConfigurationFileNames.credentials].absolute()}: {err}")
         
+    serial_resources = str(get_config('SERIAL_RECOVERY_RESOURCES') or '').split(',')
+    for resource in configuration.resources.values():
+        policy = resource.expired_session_recovery
+        if policy is None or policy.grace_seconds is None:
+            continue
+        if (get_config('LAB_RECOVERY_STATE_FILE') or
+                get_config('SERIAL_RECOVERY_STATE_DIR') and resource.identifier in serial_resources):
+            raise InvalidConfigurationValueError(f'{resource.identifier}: expired session recovery requires the standard ownership store')
+        laboratory = configuration.laboratories.get(policy.checker_laboratory)
+        if not laboratory or not laboratory.bypass_resource_health or resource.identifier not in laboratory.resources:
+            raise InvalidConfigurationValueError(f'{resource.identifier}: checker laboratory must include the resource and bypass ordinary health')
     return configuration
 
 def _parse_healthchecks_config(config: Optional[dict]) -> List[Healthcheck]:
