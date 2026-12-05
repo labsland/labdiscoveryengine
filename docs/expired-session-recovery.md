@@ -16,6 +16,7 @@ robot-1:
     native-idle:
       type: json-success
       idle_only: true
+      recovery_only: true
       url: http://127.0.0.1:8000/native-idle
     robotchecker:
       type: robotchecker
@@ -33,6 +34,8 @@ was lost. A generic liveness or hardware health endpoint is insufficient. Verify
 the native owner, start and cleanup lifecycle before enabling the policy. Keep
 the checker laboratory accessible only to the checker credentials and configure
 it to bypass the ordinary health filter.
+
+`recovery_only: true` keeps the idle endpoint out of ordinary health checks.
 
 The worker waits until the stored session deadline plus the grace period. When
 there is no native session ID it also waits past the initialization deadline by

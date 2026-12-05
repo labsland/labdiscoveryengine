@@ -63,9 +63,11 @@ class RobotcheckerHealthcheck(HttpHealthcheck):
 
 class JsonSuccessHealthcheck(HttpHealthcheck):
     """Opt-in passive endpoint requiring HTTP 200 and JSON success=true."""
-    def __init__(self, identifier: str, url: str, timeout: float = 10, idle_only: bool = False):
+    def __init__(self, identifier: str, url: str, timeout: float = 10, idle_only: bool = False,
+                 recovery_only: bool = False):
         super().__init__(identifier, url, timeout)
         self.idle_only = idle_only
+        self.recovery_only = recovery_only
 
 class Camera:
     """

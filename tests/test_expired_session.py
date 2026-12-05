@@ -160,6 +160,15 @@ class ExpiredSessionRedis(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get(self.keys.maintenance()), 'operator')
         self.assertFalse(await self.store.exists(self.hold))
 
+    async def test_recovery_only_probe_does_not_change_ordinary_health(self):
+        readiness = self.resource.expired_session_recovery.readiness
+        readiness.recovery_only = True
+        self.native_idle = False
+        self.maintenance_during_probe = True
+        await self.worker._check_robotchecker_health()
+        self.assertEqual(await self.store.hget(self.keys.health(), 'status'), 'healthy')
+        self.assertFalse(await self.store.exists(self.keys.maintenance()))
+
     async def test_checker_only_generation_and_manual_hold(self):
         await self.terminal()
         await self.enqueue('checker', 'private')

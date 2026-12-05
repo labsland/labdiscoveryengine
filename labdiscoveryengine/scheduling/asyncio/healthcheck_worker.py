@@ -120,7 +120,7 @@ class ResourceHealthchecksWorker:
         # cleanup. Opt-in deployments must not cache that transient failure as
         # idle hardware health. WATCH detects even an acquire/release cycle that
         # occurs entirely during the HTTP checks; a before/after GET cannot.
-        idle_only = any(isinstance(check, JsonSuccessHealthcheck) and check.idle_only
+        idle_only = any(isinstance(check, JsonSuccessHealthcheck) and check.idle_only and not check.recovery_only
                         for check in self.resource.healthchecks)
         # Maintenance also excludes probing endpoints that can touch hardware.
         if await aioredis_store.exists(self.resource_keys.maintenance(), self.resource_keys.base() + ':recovery-hold'):
@@ -217,6 +217,7 @@ class ResourceHealthchecksWorker:
             healthcheck
             for healthcheck in self.resource.healthchecks
             if isinstance(healthcheck, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))
+            and not getattr(healthcheck, 'recovery_only', False)
         ]
 
         if not robotchecker_healthchecks:
