@@ -217,7 +217,7 @@ class ResourceHealthchecksWorker:
             healthcheck
             for healthcheck in self.resource.healthchecks
             if isinstance(healthcheck, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))
-            and not getattr(healthcheck, 'recovery_only', False)
+            and (require_all or not getattr(healthcheck, 'recovery_only', False))
         ]
 
         if not robotchecker_healthchecks:

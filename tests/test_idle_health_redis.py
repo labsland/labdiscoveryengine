@@ -12,6 +12,7 @@ import redis.asyncio as redis
 from labdiscoveryengine.data import JsonSuccessHealthcheck
 from labdiscoveryengine.scheduling.keys import ResourceKeys
 from labdiscoveryengine.scheduling.asyncio.healthcheck_worker import ResourceHealthchecksWorker
+from labdiscoveryengine.scheduling.data import ResourceHealth
 
 
 @unittest.skipUnless(shutil.which('redis-server'), 'Requires disposable redis-server')
@@ -195,6 +196,25 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
             resume.set();await asyncio.wait_for(task,3)
         self.worker._collect_health.assert_not_called()
         self.assertTrue(__import__('pathlib').Path(self.folder.name,'board-1.probe').exists())
+
+    async def test_recovery_only_probe_is_required_for_rejection_but_not_ordinary_health(self):
+        ordinary = self.worker.resource.healthchecks[0]
+        readiness = JsonSuccessHealthcheck('private', 'http://unused.invalid', idle_only=True,
+                                          recovery_only=True)
+        self.worker.resource.healthchecks.append(readiness)
+
+        async def sample(check):
+            return SimpleNamespace(status='healthy' if check is ordinary else 'broken',
+                                   message=None if check is ordinary else 'no verified baseline')
+
+        with patch.object(self.worker, '_run_json_success_healthcheck', side_effect=sample) as probe:
+            normal = await self.worker._collect_health()
+            self.assertEqual(normal[0], ResourceHealth.states.healthy)
+            probe.assert_awaited_once_with(ordinary)
+            strict = await self.worker._collect_health(require_all=True)
+            self.assertEqual(strict[0], ResourceHealth.states.broken)
+            self.assertEqual(strict[1], 'no verified baseline')
+            probe.assert_awaited_with(readiness)
 
     async def test_only_a_fresh_complete_probe_can_release_an_explicit_rejection(self):
         import time
