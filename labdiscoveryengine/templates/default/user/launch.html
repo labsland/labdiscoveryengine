@@ -50,7 +50,7 @@
                 <div id="launch-spinner" class="spinner-border text-primary flex-shrink-0" role="status" aria-hidden="true"></div>
                 <div class="flex-grow-1">
                     <h3 id="launch-title" class="mb-2">{{ gettext("Accessing") }}</h3>
-                    <p id="launch-message" class="mb-2">{{ gettext("Starting reserve process...") }}</p>
+                    <p id="launch-message" class="mb-2" role="status">{{ gettext("Starting reserve process...") }}</p>
                     <pre id="launch-details" class="d-none bg-light border rounded p-3 mt-3 mb-0 small text-wrap"></pre>
                     <div id="launch-actions" class="d-none mt-3">
                         <a class="btn btn-primary" href="{{ url_for('.index') }}">{{ gettext("Back to laboratories") }}</a>
@@ -77,6 +77,7 @@
     var RESOURCE_UNAVAILABLE_TITLE = {{ gettext("Resource unavailable")|tojson }};
     var RESOURCE_UNAVAILABLE_MESSAGE = {{ gettext("This resource is currently marked as unavailable by the checker. Normal access avoids it until the checker reports it healthy again.")|tojson }};
     var RESERVATION_ERROR_TITLE = {{ gettext("Reservation failed")|tojson }};
+    var RESERVATION_FINISHED_TITLE = {{ gettext("Reservation finished")|tojson }};
     var TEST_ACCESS_HINT = {{ gettext("Use a test laboratory for diagnostic access to a broken robot.")|tojson }};
 
     function setLaunchMessage(message) {
@@ -108,7 +109,8 @@
         } else if (response.status === "pending") {
             setLaunchMessage(RESERVE_WAITING_MESSAGE);
         } else if (response.status === "finished") {
-            setLaunchMessage(RESERVE_FINISHED_MESSAGE);
+            showTerminalError(RESERVATION_FINISHED_TITLE, response.message || RESERVE_FINISHED_MESSAGE);
+            return;
         } else if (response.status === "broken" || response.status === "unavailable") {
             showTerminalError(RESOURCE_UNAVAILABLE_TITLE, RESOURCE_UNAVAILABLE_MESSAGE, response.message || BROKEN_FINISHED_MESSAGE);
             return;

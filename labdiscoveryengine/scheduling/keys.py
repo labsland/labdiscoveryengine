@@ -13,6 +13,8 @@ class Keys:
 
 class ReservationKeys:
 
+    queue_idle_deadlines = 'lde:queue-idle-deadlines'
+
     class parameters:
         status = 'status'
         metadata = 'metadata'

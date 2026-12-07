@@ -32,7 +32,7 @@
                             <p class="flex-grow-1" style="font-size: 0.9em;">{{ lab.description }}</p>
                             <div>
                                 <button data-laboratory="{{ lab.identifier }}" data-group="{{ group['name'] }}" class="btn btn-primary btn-sm mb-2 access-btn lab-access-btn" style="font-weight: 600; border-radius: 15px;"><i class="fas fa-arrow-right icon-normal"></i><i class="fas fa-spin fa-spinner icon-spin" style="display: none"></i> <span>{{ gettext("Access") }}</span></button>
-                                <p id="message-lab-{{ lab.identifier }}" class="" style="font-size: 0.9em"></p>
+                                <p id="message-lab-{{ lab.identifier }}" style="font-size: 0.9em" role="status"></p>
                             </div>
                             <div class="mt-2">
                                 <a href="#" class="btn btn-link btn-sm toggle-keywords text-decoration-none" data-bs-toggle="collapse" data-bs-target="#keywords{{ loop.index }}"><i class="fas fa-tags"></i> <span>{{ gettext("Keywords") }}</span></a>
@@ -108,6 +108,7 @@
 
 {% block tail %}
 <script>
+    var ACCESS_MESSAGE = {{ gettext("Access")|tojson }};
     var ACCESSING_MESSAGE = {{ gettext("Accessing")|tojson }};
     var RESERVE_STARTING_MESSAGE = {{ gettext("Starting reserve process...")|tojson }};
     var RESERVE_WAITING_MESSAGE = {{ gettext("Waiting to be ready...")|tojson }};
@@ -159,17 +160,8 @@
       });
     });
 
-    function processGetReservationSuccess (response, laboratory, resource) {
-        var messageDomIdentifier;
-
-// The original plan was to have a specific message field for each resource but it doesn't fit all that great so we use only one
-// message field (from the lab in general).
-//        if (resource === null)
-//            messageDomIdentifier = "#message-lab-" + laboratory;
-//        else
-//            messageDomIdentifier = "#message-resource-" + laboratory + "-" + resource;
-
-        messageDomIdentifier = "#message-lab-" + laboratory;
+    function processGetReservationSuccess (response, laboratory, accessButton) {
+        var messageDomIdentifier = "#message-lab-" + laboratory;
 
         var previousState = "?previous_status=" + response.status;
         if (response.status === "ready") {
@@ -184,7 +176,12 @@
         } else if (response.status === "pending") {
             $(messageDomIdentifier).text(RESERVE_WAITING_MESSAGE);
         } else if (response.status === "finished") {
-            $(messageDomIdentifier).text(RESERVE_FINISHED_MESSAGE);
+            $(messageDomIdentifier).text(response.message || RESERVE_FINISHED_MESSAGE);
+            $(".access-btn").prop("disabled", false);
+            accessButton.find("span").text(ACCESS_MESSAGE);
+            accessButton.find(".icon-normal").show();
+            accessButton.find(".icon-spin").hide();
+            return;
         } else if (response.status === "broken" || response.status === "unavailable") {
             $(messageDomIdentifier).text(response.message || BROKEN_FINISHED_MESSAGE);
             return;
@@ -197,7 +194,7 @@
             type: "GET"
         }).done(function (response) {
             if (response.success) {
-                processGetReservationSuccess(response, laboratory, resource);
+                processGetReservationSuccess(response, laboratory, accessButton);
             } else {
                 // TODO
             }
@@ -210,6 +207,7 @@
     $(document).ready(function () {
     
         $(".access-btn").click(function () {
+            var accessButton = $(this);
 
             $(".access-btn").attr("disabled", "disabled");
 
@@ -248,7 +246,7 @@
                 data: JSON.stringify(requestData),
             }).done(function (response) {
                 if (response.success) {
-                    processGetReservationSuccess(response, laboratory, resource);
+                    processGetReservationSuccess(response, laboratory, accessButton);
                 } else {
                     // TODO
                 }

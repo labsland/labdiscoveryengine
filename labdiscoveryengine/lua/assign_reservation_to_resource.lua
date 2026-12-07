@@ -74,14 +74,20 @@ local function claim(id)
     if not metadata or (status ~= "pending" and status ~= "queued" and status ~= "cancelling") then
         return false
     end
+    local now = redis.call('TIME')
+    local time = tonumber(now[1]) + tonumber(now[2]) / 1000000
+    local idle_deadline = redis.call('zscore', 'lde:queue-idle-deadlines', id)
+    if idle_deadline and time >= tonumber(idle_deadline) then
+        -- The sweeper will finish this request even if all candidates remain blocked.
+        return false
+    end
     if redis.call("hsetnx", key, ":assigned", 1) == 0 then
         return false
     end
     -- Claim and retention are one atomic operation. The existing
     -- one-hour queue deadline must not expire an owned session.
-    local now = redis.call('TIME')
-    redis.call('hset', key, 'initialization_deadline',
-        tonumber(now[1]) + tonumber(now[2]) / 1000000 + initialization_timeout)
+    redis.call('hset', key, 'initialization_deadline', time + initialization_timeout)
+    redis.call('zrem', 'lde:queue-idle-deadlines', id)
     redis.call("persist", key)
     redis.call("persist", key .. ":resources")
     redis.call("persist", "lde:external-request:" .. id)

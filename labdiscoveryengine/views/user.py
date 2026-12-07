@@ -226,7 +226,10 @@ def reservation_get(reservation_id: str):
     if not reservation_status:
         return jsonify(success=False, message='Reservation not found'), 404
 
-    return jsonify(success=True, **reservation_status.todict())
+    result = reservation_status.todict()
+    if reservation_status.status == 'finished' and reservation_status.message:
+        result['message'] = gettext(reservation_status.message)
+    return jsonify(success=True, **result), 200, {'Cache-Control': 'no-store'}
 
 @user_blueprint.route('/api/reservations/<reservation_id>', methods=['DELETE'])
 def reservation_delete(reservation_id: str):

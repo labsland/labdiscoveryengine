@@ -8,7 +8,7 @@ import os
 import time
 from typing import List, Dict, Optional
 
-from flask import Flask
+from flask import Flask, current_app, has_app_context
 from flask_redis import FlaskRedis
 
 from labdiscoveryengine.scheduling.keys import ReservationKeys, ResourceKeys, UserKeys
@@ -65,11 +65,15 @@ class SyncLuaScripts:
         resources = reservation_request.resources
         user_identifier = reservation_request.user_identifier
 
-        args = [reservation_id, reservation_metadata, laboratory, priority, user_identifier]
+        idle_timeout = current_app.config['RESERVATION_QUEUE_IDLE_TIMEOUT']
+        args = [reservation_id, reservation_metadata, laboratory, priority, user_identifier, idle_timeout]
         # resources is passed as a list after
         args.extend(resources)
 
-        self._run_lua_script(ScriptNames.store_reservation, args=args)
+        self._run_lua_script(ScriptNames.store_reservation, keys=[ReservationKeys.queue_idle_deadlines], args=args)
+
+    def update_queue_wait(self, action: str, reservation_id: str) -> int:
+        return self._run_lua_script(ScriptNames.manage_queue_wait, args=[action, reservation_id])
 
     def get_reservation_status(self, reservation_id: str) -> ReservationStatus:
         """
@@ -124,7 +128,6 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
                 feature_filtered_resources.append(resource_name)
         candidate_resources = feature_filtered_resources
 
-    from flask import current_app, has_app_context
     recovery_file = current_app.config.get('LAB_RECOVERY_STATE_FILE') if has_app_context() else None
     if recovery_file:
         from pathlib import Path
@@ -248,6 +251,8 @@ def get_reservation_status(username: str, reservation_id: str, previous_reservat
     if not _owns_reservation(username, reservation_id):
         return None
 
+    # Renew once per client request. Internal reads and long-poll wakeups do not renew it.
+    sync_lua_scripts.update_queue_wait('poll', reservation_id)
     t0 = time.time()
     reservation_status: ReservationStatus = sync_lua_scripts.get_reservation_status(reservation_id)
 
@@ -267,37 +272,6 @@ def get_reservation_status(username: str, reservation_id: str, previous_reservat
 
     return reservation_status
 
-_CANCEL_RESERVATION_SCRIPT = """
-local key = KEYS[1]
-local state = redis.call('hget', key, 'status')
-if not state then return 0 end
-if state == 'finished' or state == 'broken' or state == 'unavailable' then return 1 end
-local next_state = 'cancelling'
--- Allocation writes :assigned and the resource owner in one Lua operation.
--- Cancellation must make this decision atomically against that allocation.
--- Missing/corrupt ownership evidence is NOT proof that a session never started.
-local count = redis.call('scard', key .. ':resources')
-if (state == 'pending' or state == 'queued' or state == 'cancelling')
-    and redis.call('hexists', key, ':assigned') == 0
-    and redis.call('hexists', key, 'start_attempted') == 0
-    and redis.call('hexists', key, 'session_id') == 0
-    and count > 0 and count <= 1000 then
-    local owned = false
-    for _, resource in ipairs(redis.call('smembers', key .. ':resources')) do
-        if redis.call('get', 'lde:resources:' .. resource .. ':assigned') == ARGV[1] then
-            owned = true
-        end
-    end
-    if not owned then next_state = 'finished' end
-end
-redis.call('hset', key, 'status', next_state)
-redis.call('publish', key .. ':channel', next_state)
--- Do not delete or expire any resource owner. Finished queue entries are
--- already discarded by the allocator without acquiring physical hardware.
-return 1
-"""
-
-
 def cancel_reservation(user_identifier: str, reservation_id: str) -> bool:
     """
     Cancel a reservation.
@@ -306,15 +280,13 @@ def cancel_reservation(user_identifier: str, reservation_id: str) -> bool:
         return False
 
     reservation_key = ReservationKeys(reservation_id).base()
-    current_status = redis_store.hget(reservation_key, ReservationKeys.parameters.status)
-    if current_status is None:
+    status = redis_store.hget(reservation_key, ReservationKeys.parameters.status)
+    if status in ReservationKeys.states.finished_states:
+        return True
+    if status is None or not sync_lua_scripts.update_queue_wait('cancel', reservation_id):
         redis_store.srem(UserKeys(user_identifier).reservations(), reservation_id)
         return False
-
-    if current_status in ReservationKeys.states.finished_states:
-        return True
-
-    return bool(redis_store.eval(_CANCEL_RESERVATION_SCRIPT, 1, reservation_key, reservation_id))
+    return True
         
 
 def get_reservation_list(user_identifier: str, user_role: str) -> List[str]:

@@ -146,4 +146,7 @@ class AsyncLuaScripts:
                                                current_app.config.get('RESERVATION_INITIALIZATION_TIMEOUT', 300),
                                                checker])
 
+    async def expire_idle_reservations(self):
+        return await self._run_lua_script(ScriptNames.manage_queue_wait, args=['sweep'])
+
 async_lua_scripts = AsyncLuaScripts()

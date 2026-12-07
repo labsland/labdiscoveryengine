@@ -242,7 +242,7 @@ def reservation_get(reservation_id: str):
     if not reservation_status:
         return jsonify(success=False, message='Reservation not found'), 404
 
-    return jsonify(success=True, **reservation_status.todict())
+    return jsonify(success=True, **reservation_status.todict()), 200, {'Cache-Control': 'no-store'}
 
 @external_v1_blueprint.route('/reservations/<reservation_id>', methods=['DELETE'])
 def reservation_delete(reservation_id: str):

@@ -12,6 +12,7 @@ import redis
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT / "labdiscoveryengine" / "lua" / "get_reservation_status.lua"
 REDIS_SERVER = shutil.which('redis-server')
+IDLE_DEADLINES = 'lde:queue-idle-deadlines'
 
 
 def _find_free_port() -> int:
@@ -69,14 +70,17 @@ class ReservationStatusLuaScriptTestCase(unittest.TestCase):
     def setUp(self):
         self.redis.flushdb()
         self.script = self.redis.register_script(SCRIPT_PATH.read_text(encoding="utf-8"))
+        self.queue_wait = self.redis.register_script(SCRIPT_PATH.with_name('manage_queue_wait.lua').read_text())
+        self.store_reservation = self.redis.register_script(SCRIPT_PATH.with_name('store_reservation.lua').read_text())
+        self.allocate = self.redis.register_script(SCRIPT_PATH.with_name('assign_reservation_to_resource.lua').read_text())
 
     def test_pending_status_is_preserved_when_reservation_leaves_queue_before_hash_updates(self):
         reservation_id = "res-1"
         reservation_key = f"lde:reservations:{reservation_id}"
 
-        self.redis.hset(reservation_key, mapping={"status": "pending"})
+        self.redis.hset(reservation_key, mapping={"status": "pending", "metadata": "{}", ":assigned": "1"})
         self.redis.sadd(f"{reservation_key}:resources", "boolean-s1i3")
-        self.redis.zadd("lde:resources:boolean-s1i3:queues:priorities", {"normal": 0})
+        self.redis.set("lde:resources:boolean-s1i3:assigned", reservation_id)
 
         status, external_session_id, position, url, message, assigned_resource = self.script(args=[reservation_id])
 
@@ -87,52 +91,185 @@ class ReservationStatusLuaScriptTestCase(unittest.TestCase):
         self.assertFalse(message)
         self.assertFalse(assigned_resource)
 
+    def test_queue_position_excludes_expired_terminal_and_claimed_entries(self):
+        base = 'lde:resources:robot'
+        self.redis.zadd(base + ':queues:priorities', {'0': 0, '1': 1})
+        self.redis.rpush(base + ':queues:0', 'expired', 'finished', 'claimed', 'waiting')
+        self.redis.rpush(base + ':queues:1', 'broken', 'request')
+        for identifier, status in (
+            ('finished', 'finished'), ('claimed', 'pending'), ('waiting', 'pending'),
+            ('broken', 'broken'), ('request', 'pending'),
+        ):
+            self.redis.hset('lde:reservations:' + identifier, mapping={'status': status, 'metadata': '{}'})
+        self.redis.hset('lde:reservations:claimed', ':assigned', '1')
+        self.redis.sadd('lde:reservations:request:resources', 'robot')
+        self.redis.set(base + ':assigned', 'old-owner')
+
+        result = self.script(args=['request'])
+
+        self.assertEqual(result[:3], ['queued', None, 1])
+        self.assertEqual(self.redis.get(base + ':assigned'), 'old-owner')
+        self.assertEqual(self.redis.llen(base + ':queues:0'), 4)
+
+    def test_claimed_request_is_pending_even_with_an_entry_on_a_peer(self):
+        key = 'lde:reservations:claimed'
+        self.redis.hset(key, mapping={'status': 'pending', 'metadata': '{}', ':assigned': '1'})
+        self.redis.sadd(key + ':resources', 'owner', 'peer')
+        self.redis.set('lde:resources:owner:assigned', 'claimed')
+        self.redis.zadd('lde:resources:peer:queues:priorities', {'0': 0})
+        self.redis.rpush('lde:resources:peer:queues:0', 'claimed')
+
+        self.assertEqual(self.script(args=['claimed'])[:3], ['pending', None, None])
+
+    def test_complete_unowned_request_with_no_queue_is_unavailable(self):
+        key = 'lde:reservations:orphan'
+        self.redis.hset(key, mapping={'status': 'pending', 'metadata': '{}'})
+        self.redis.sadd(key + ':resources', 'robot')
+        self.redis.set('lde:resources:robot:assigned', 'old-owner')
+
+        result = self.script(args=['orphan'])
+
+        self.assertEqual(result[0], 'unavailable')
+        self.assertTrue(result[4])
+        self.assertEqual(self.redis.hget(key, 'status'), 'pending')
+        self.assertEqual(self.redis.get('lde:resources:robot:assigned'), 'old-owner')
+        # Preserve a legacy owner even if the request lacks its claim flag.
+        self.redis.set('lde:resources:robot:assigned', 'orphan')
+        self.assertEqual(self.script(args=['orphan'])[0], 'pending')
+
+    def test_idle_wait_expires_across_candidates_even_when_resource_is_blocked(self):
+        key = 'lde:reservations:waiting'
+        owner = 'lde:resources:robot:assigned'
+        self.redis.set(owner, 'broken-owner')
+        self.redis.set('lde:resources:peer:maintenance', 'operator')
+        self.store_reservation(keys=[IDLE_DEADLINES], args=['waiting', '{}', 'lab', 0, 'student', 120, 'robot', 'peer'])
+        self.store_reservation(keys=[IDLE_DEADLINES], args=['next', '{}', 'lab', 0, 'student', 120, 'robot'])
+        now = self.redis.time()[0]
+        self.assertAlmostEqual(self.redis.zscore(IDLE_DEADLINES, 'waiting'), now + 120, delta=2)
+        self.redis.zadd(IDLE_DEADLINES, {'waiting': now - 1})
+
+        self.assertEqual(self.queue_wait(args=['sweep']), 1)
+
+        self.assertEqual(self.redis.lrange('lde:resources:robot:queues:0', 0, -1), ['next'])
+        self.assertFalse(self.redis.exists('lde:resources:peer:queues:0'))
+        self.assertEqual(self.script(args=['waiting'])[0], 'finished')
+        self.assertGreater(self.redis.ttl(key), 3500)
+        self.assertEqual(self.redis.get(owner), 'broken-owner')
+        self.assertEqual(self.redis.get('lde:resources:peer:maintenance'), 'operator')
+        self.assertIsNone(self.redis.zscore(IDLE_DEADLINES, 'waiting'))
+        self.assertEqual(self.queue_wait(args=['sweep']), 0)
+
+    def test_idle_deadline_and_claim_each_win_in_their_own_order(self):
+        for identifier in ('already-expired', 'claimed-first'):
+            self.store_reservation(keys=[IDLE_DEADLINES], args=[identifier, '{}', 'lab', 0, 'student', 120, 'robot'])
+        self.redis.zadd(IDLE_DEADLINES, {'already-expired': self.redis.time()[0] - 1})
+
+        self.assertEqual(self.allocate(args=['robot']), 'claimed-first')
+        self.assertIsNone(self.redis.zscore(IDLE_DEADLINES, 'claimed-first'))
+        self.assertEqual(self.queue_wait(args=['sweep']), 1)
+        self.assertEqual(self.script(args=['already-expired'])[0], 'finished')
+        self.assertFalse(self.redis.hexists('lde:reservations:already-expired', ':assigned'))
+        self.assertEqual(self.redis.get('lde:resources:robot:assigned'), 'claimed-first')
+        self.assertEqual(self.redis.ttl('lde:reservations:claimed-first'), -1)
+        self.assertEqual(self.queue_wait(args=['cancel', 'claimed-first']), 1)
+        self.assertEqual(self.script(args=['claimed-first'])[0], 'cancelling')
+
+    def test_idle_index_compatibility_and_stale_entries(self):
+        self.store_reservation(args=['legacy', '{}', 'lab', 0, 'student', 'robot'])
+        self.store_reservation(keys=[IDLE_DEADLINES], args=['disabled', '{}', 'lab', 0, 'student', 0, 'robot'])
+        with self.assertRaises(redis.ResponseError):
+            self.store_reservation(keys=[IDLE_DEADLINES], args=['invalid', '{}', 'lab', 0, 'student', -1, 'robot'])
+        self.assertFalse(self.redis.exists('lde:reservations:invalid'))
+        self.assertEqual(self.redis.lrange('lde:resources:robot:queues:0', 0, -1), ['legacy', 'disabled'])
+        self.assertFalse(self.redis.exists(IDLE_DEADLINES))
+
+        self.redis.zadd(IDLE_DEADLINES, {'missing': 0, 'legacy': 0})
+        # A legacy owner whose claim flag is missing must never be treated as abandoned.
+        self.redis.set('lde:resources:robot:assigned', 'legacy')
+        self.assertEqual(self.queue_wait(args=['sweep']), 2)
+        self.assertFalse(self.redis.exists(IDLE_DEADLINES, 'lde:reservations:missing'))
+        self.assertEqual(self.redis.hget('lde:reservations:legacy', 'status'), 'pending')
+        self.assertEqual(self.redis.get('lde:resources:robot:assigned'), 'legacy')
+
+    def test_authenticated_http_poll_renews_until_deadline_and_cannot_revive_wait(self):
+        from unittest.mock import patch
+        from tests.views.test_external import ExternalTestCase
+        from labdiscoveryengine.scheduling.sync import web_api
+
+        ExternalTestCase.setUpClass()
+        self.addCleanup(ExternalTestCase.tearDownClass)
+        case = ExternalTestCase()
+        with patch.object(web_api, 'redis_store', self.redis), \
+                patch.object(web_api, 'is_mongo_active', return_value=False), \
+                patch.dict(web_api.sync_lua_scripts._SCRIPT_INSTANCES):
+            web_api.sync_lua_scripts.initialize_web_lua_scripts()
+            payload = dict(laboratory='dummy', resources=['fpga-1'], userIdentifier='student',
+                           backUrl='https://example.invalid')
+            created = case.client.post('/external/v1/reservations/', json=payload, headers=case._auth_headers())
+            self.assertEqual(created.status_code, 200)
+            identifier = created.json['reservation_id']
+            path = '/external/v1/reservations/' + identifier
+            now = self.redis.time()[0]
+            near_deadline = now + 5
+            self.redis.zadd(IDLE_DEADLINES, {identifier: near_deadline})
+
+            self.assertEqual(case.client.get(path).status_code, 401)
+            self.assertIsNone(web_api.get_reservation_status('other-account', identifier))
+            self.assertEqual(web_api.sync_lua_scripts.get_reservation_status(identifier).status, 'queued')
+            self.assertEqual(self.redis.zscore(IDLE_DEADLINES, identifier), near_deadline)
+            response = case.client.get(path, headers=case._auth_headers())
+            self.assertEqual(response.json['status'], 'queued')
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertGreater(self.redis.zscore(IDLE_DEADLINES, identifier), now + 100)
+
+            self.redis.zadd(IDLE_DEADLINES, {identifier: now - 1})
+            expired = case.client.get(path, headers=case._auth_headers())
+            self.assertEqual(expired.json['status'], 'finished')
+            self.assertIn('expired', expired.json['message'])
+            self.assertIsNone(self.redis.zscore(IDLE_DEADLINES, identifier))
+            self.assertFalse(self.redis.exists('lde:resources:fpga-1:queues:0'))
+
     def test_unassigned_cancel_finishes_without_releasing_another_owner(self):
-        from labdiscoveryengine.scheduling.sync.web_api import _CANCEL_RESERVATION_SCRIPT
         key = 'lde:reservations:waiting'
         self.redis.hset(key, mapping={'status':'queued', 'metadata':'{}'})
         self.redis.sadd(key+':resources', 'resource-1')
         self.redis.set('lde:resources:resource-1:assigned', 'active-owner')
-        self.assertEqual(self.redis.eval(_CANCEL_RESERVATION_SCRIPT, 1, key, 'waiting'), 1)
+        self.assertEqual(self.queue_wait(args=['cancel', 'waiting']), 1)
         self.assertEqual(self.redis.hget(key, 'status'), 'finished')
         self.assertEqual(self.redis.get('lde:resources:resource-1:assigned'), 'active-owner')
 
     def test_cancel_after_assignment_preserves_owner_and_requests_cleanup(self):
-        from labdiscoveryengine.scheduling.sync.web_api import _CANCEL_RESERVATION_SCRIPT
         key='lde:reservations:owned'
         self.redis.hset(key,mapping={'status':'pending', ':assigned':'1'})
         self.redis.sadd(key+':resources','resource-1')
         self.redis.set('lde:resources:resource-1:assigned','owned')
-        self.redis.eval(_CANCEL_RESERVATION_SCRIPT,1,key,'owned')
+        self.queue_wait(args=['cancel', 'owned'])
         self.assertEqual(self.redis.hget(key,'status'),'cancelling')
         self.assertEqual(self.redis.get('lde:resources:resource-1:assigned'),'owned')
 
     def test_uncertain_or_missing_ownership_evidence_never_fast_finishes(self):
-        from labdiscoveryengine.scheduling.sync.web_api import _CANCEL_RESERVATION_SCRIPT
         for extra, resource_set, resource_owner in [({'start_attempted':'1'},True,False),({'session_id':'unknown'},True,False),({},False,False),({},True,True)]:
             self.redis.flushdb();key='lde:reservations:uncertain'
             self.redis.hset(key,mapping=dict(status='pending',**extra))
             if resource_set:self.redis.sadd(key+':resources','resource-1')
             if resource_owner:self.redis.set('lde:resources:resource-1:assigned','uncertain')
-            self.redis.eval(_CANCEL_RESERVATION_SCRIPT,1,key,'uncertain')
+            self.queue_wait(args=['cancel', 'uncertain'])
             self.assertEqual(self.redis.hget(key,'status'),'cancelling')
 
     def test_cancel_cannot_revive_terminal_state_or_create_missing_hash(self):
-        from labdiscoveryengine.scheduling.sync.web_api import _CANCEL_RESERVATION_SCRIPT
         for state in ('finished','broken','unavailable'):
             key='lde:reservations:'+state;self.redis.hset(key,'status',state)
-            self.redis.eval(_CANCEL_RESERVATION_SCRIPT,1,key,state)
+            self.queue_wait(args=['cancel', state])
             self.assertEqual(self.redis.hget(key,'status'),state)
-        self.assertEqual(self.redis.eval(_CANCEL_RESERVATION_SCRIPT,1,'lde:reservations:missing','missing'),0)
+        self.assertEqual(self.queue_wait(args=['cancel', 'missing']),0)
         self.assertFalse(self.redis.exists('lde:reservations:missing'))
 
     def test_cancel_wins_before_allocation_without_claiming_hardware(self):
-        from labdiscoveryengine.scheduling.sync.web_api import _CANCEL_RESERVATION_SCRIPT
         key='lde:reservations:waiting';self.redis.hset(key,mapping={'status':'pending','metadata':'{}'})
         self.redis.sadd(key+':resources','resource-1')
         self.redis.zadd('lde:resources:resource-1:queues:priorities',{'normal':0})
         self.redis.rpush('lde:resources:resource-1:queues:normal','waiting')
-        self.redis.eval(_CANCEL_RESERVATION_SCRIPT,1,key,'waiting')
+        self.queue_wait(args=['cancel', 'waiting'])
         assign=self.redis.register_script((ROOT/'labdiscoveryengine/lua/assign_reservation_to_resource.lua').read_text())
         self.assertFalse(assign(args=['resource-1']))
         self.assertFalse(self.redis.exists('lde:resources:resource-1:assigned'))
@@ -183,7 +320,8 @@ class ReservationStatusLuaScriptTestCase(unittest.TestCase):
         self.assertEqual(store.ttl(key),-1); self.assertEqual(store.ttl(key+':resources'),-1)
         self.assertEqual(store.ttl(claim_key),-1)
         # Admission remains controllable after the independent user index expires.
-        with patch.object(web_api,'redis_store',store):
+        with patch.object(web_api, 'redis_store', store), patch.dict(web_api.sync_lua_scripts._SCRIPT_INSTANCES):
+            web_api.sync_lua_scripts.initialize_web_lua_scripts()
             self.assertTrue(web_api._owns_reservation('owner',processor.reservation_id))
             self.assertFalse(web_api._owns_reservation('other',processor.reservation_id))
             self.assertFalse(web_api.cancel_reservation('other',processor.reservation_id))

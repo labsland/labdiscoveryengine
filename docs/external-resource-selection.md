@@ -77,6 +77,20 @@ Tests include isolated Redis Lua allocation/status, scoped discovery, idempotent
 admission, lost startup, malformed cleanup, restart cancellation and stale-owner
 release. They use vendor-neutral fake resources, not live equipment.
 
+## Queue inactivity
+
+New requests can wait up to one hour before assignment. During that time, each
+authenticated status GET renews a queue inactivity deadline, which defaults to
+120 seconds (`RESERVATION_QUEUE_IDLE_TIMEOUT`). Poll more frequently than the
+configured limit. Set it to `0` to keep only the one-hour limit for new requests.
+A request that stops polling is removed from all its candidate queues and
+reports `finished` with an expiry message until the original request record
+expires. An idempotent POST replay does not renew the deadline.
+
+Queue inactivity applies until the scheduler claims a resource. It never
+cancels a claimed session or releases a resource's ownership. Existing requests
+created without an inactivity deadline keep their original TTL.
+
 ## Independent session deadlines
 
 Resource assignment atomically records `initialization_deadline` using Redis

@@ -8,15 +8,28 @@
 -- * laboratory_id: str
 -- * priority: int
 -- * current_user: str
+-- * queue_idle_timeout: number (only when KEYS[1] is the deadline index)
 -- * resources: List[str]
 -----------------------------
+
+redis.replicate_commands()
 
 local reservation_id = ARGV[1]
 local reservation_metadata = ARGV[2]
 local laboratory = ARGV[3]
 local priority = tonumber(ARGV[4])
 local current_user = ARGV[5]
-local resources = {} -- onwards
+local idle_index = KEYS[1]
+local resource_start = 6
+local idle_timeout = 0
+if idle_index then
+    idle_timeout = tonumber(ARGV[6])
+    if not idle_timeout or idle_timeout ~= idle_timeout or idle_timeout < 0 or idle_timeout > 3600 then
+        return redis.error_reply('Invalid reservation queue idle timeout')
+    end
+    resource_start = 7
+end
+local resources = {}
 
 local reservation_key = "lde:reservations:" .. reservation_id
 
@@ -25,7 +38,7 @@ if redis.call('exists', reservation_key) == 1 then
     return redis.error_reply('Reservation already exists')
 end
 
-for i = 6, #ARGV do
+for i = resource_start, #ARGV do
     table.insert(resources, ARGV[i])
 end
 
@@ -33,6 +46,13 @@ end
 redis.call("hset", reservation_key, "status", "pending")
 redis.call("hset", reservation_key, "laboratory", laboratory)
 redis.call("hset", reservation_key, "metadata", reservation_metadata)
+redis.call("hset", reservation_key, "queue_priority", priority)
+if idle_timeout > 0 then
+    local now = redis.call('TIME')
+    local deadline = tonumber(now[1]) + tonumber(now[2]) / 1000000 + idle_timeout
+    redis.call('hset', reservation_key, 'queue_idle_timeout', idle_timeout)
+    redis.call('zadd', idle_index, deadline, reservation_id)
+end
 local fingerprint = redis.call('get', 'lde:external-request:' .. reservation_id)
 if fingerprint then
     redis.call('hset', reservation_key, 'external_request_fingerprint', fingerprint)

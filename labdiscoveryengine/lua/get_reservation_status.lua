@@ -70,7 +70,14 @@ if expired then
     return {'broken', false, false, false, 'Session time limit reached; please reserve again', resource}
 end
 
+local assigned_resource = redis.call("hget", reservation_key, "resource")
+
 if status == "pending" or status == "queued" then
+    -- Allocation records the claim before the processor publishes initialization.
+    -- A leftover entry on another candidate does not put the claim back in line.
+    if redis.call('hexists', reservation_key, ':assigned') == 1 then
+        return {'pending', false, false, false, message or false, assigned_resource or false}
+    end
 
     local resources = redis.call("smembers", reservation_key .. ":resources")
     local min_position = nil
@@ -82,17 +89,20 @@ if status == "pending" or status == "queued" then
 
         for _, priority in ipairs(resource_queues) do
             local queue = redis.call("lrange", "lde:resources:" .. resource .. ":queues:" .. priority, 0, -1)
-            for pos, res_id in ipairs(queue) do
+            for _, res_id in ipairs(queue) do
                 if res_id == reservation_id then
-                    total_position = total_position + pos - 1 -- Lua tables are 1-indexed
                     found = true
                     break
+                end
+                -- Match the allocator's claim predicate without mutating the queue.
+                local entry = redis.call('hmget', 'lde:reservations:' .. res_id, 'status', 'metadata', ':assigned')
+                if entry[2] and not entry[3] and
+                   (entry[1] == 'pending' or entry[1] == 'queued' or entry[1] == 'cancelling') then
+                    total_position = total_position + 1
                 end
             end
             if found then
                 break
-            else
-                total_position = total_position + #queue
             end
         end
 
@@ -105,10 +115,18 @@ if status == "pending" or status == "queued" then
         position = min_position
         status = "queued"
     else
-        -- A worker may have dequeued the reservation just before this status
-        -- lookup runs, while the reservation hash still says pending/queued.
-        -- Keep the request in a non-terminal state and let the next poll read
-        -- the updated initializing/ready/broken status from the hash.
+        -- Only report a lost queue for a complete request with no evidence of
+        -- a start or owner. Preserve ambiguous legacy records for reconciliation.
+        if #resources > 0 and redis.call('hexists', reservation_key, 'metadata') == 1 and
+           redis.call('hexists', reservation_key, 'start_attempted') == 0 and
+           redis.call('hexists', reservation_key, 'session_id') == 0 and not assigned_resource then
+            for _, resource in ipairs(resources) do
+                if redis.call('get', 'lde:resources:' .. resource .. ':assigned') == reservation_id then
+                    return {'pending', false, false, false, message or false, false}
+                end
+            end
+            return {'unavailable', false, false, false, 'Reservation queue entry lost; please reserve again', false}
+        end
         status = "pending"
     end
 
@@ -120,5 +138,4 @@ elseif status == "ready" or status == "cancelling" or status == "finishing" then
 end
 
 
-local assigned_resource = redis.call("hget", reservation_key, "resource")
 return { status or false, external_session_id or false, position or false, url or false, message or false, assigned_resource or false }

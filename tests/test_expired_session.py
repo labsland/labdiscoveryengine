@@ -60,13 +60,14 @@ class ExpiredSessionRedis(unittest.IsolatedAsyncioTestCase):
             self.fail('Disposable Redis failed to start')
         self.run_id = (await self.store.info('server'))['run_id']
         self.native_idle = True
+        self.native_status = 200
         self.receipt = None
         self.maintenance_during_probe = False
 
         async def native(_):
             if self.maintenance_during_probe:
                 await self.store.set(self.keys.maintenance(), 'operator')
-            return web.json_response({'success': True, 'idle': self.native_idle})
+            return web.json_response({'success': True, 'idle': self.native_idle}, status=self.native_status)
 
         async def checker(_):
             return web.json_response({'found': True, 'success': True, 'reservation_sha256': self.receipt})
@@ -159,6 +160,25 @@ class ExpiredSessionRedis(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get(self.keys.assigned()), 'old')
         self.assertEqual(await self.store.get(self.keys.maintenance()), 'operator')
         self.assertFalse(await self.store.exists(self.hold))
+
+    async def test_native_readiness_failure_keeps_checker_queued_after_expiry(self):
+        await self.terminal()
+        await self.enqueue('checker', 'private')
+        self.native_status = 503
+        self.native_idle = False
+
+        await self.worker._check_robotchecker_health()
+
+        self.assertEqual(await self.store.get(self.keys.assigned()), 'old')
+        self.assertFalse(await self.store.exists(self.hold, self.gate))
+        self.assertIsNone(await self.allocate())
+        self.assertEqual(await self.store.lrange(self.keys.base() + ':queues:0', 0, -1), ['checker'])
+
+        self.native_status = 200
+        self.native_idle = True
+        await self.worker._check_robotchecker_health()
+        self.assertEqual(await self.store.get(self.hold), CHECKER_HOLD)
+        self.assertEqual(await self.allocate(), 'checker')
 
     async def test_recovery_only_probe_does_not_change_ordinary_health(self):
         readiness = self.resource.expired_session_recovery.readiness

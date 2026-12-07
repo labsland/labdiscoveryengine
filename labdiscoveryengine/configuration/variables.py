@@ -16,6 +16,7 @@ class Config:
 
     # Independent of backend replies; starts at atomic resource assignment.
     RESERVATION_INITIALIZATION_TIMEOUT: float = float(os.environ.get('RESERVATION_INITIALIZATION_TIMEOUT') or '300')
+    RESERVATION_QUEUE_IDLE_TIMEOUT: float = float(os.environ.get('RESERVATION_QUEUE_IDLE_TIMEOUT') or '120')
     DEFAULT_MAX_TIME: float = float(os.environ.get('DEFAULT_MAX_TIME') or '300')
     DEFAULT_RESOURCE_LOGIN: Optional[str] = os.environ.get('DEFAULT_RESOURCE_LOGIN')
     DEFAULT_RESOURCE_PASSWORD: Optional[str] = os.environ.get('DEFAULT_RESOURCE_PASSWORD')

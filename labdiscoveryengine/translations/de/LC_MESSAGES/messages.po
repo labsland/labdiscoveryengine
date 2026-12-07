@@ -153,6 +153,18 @@ msgstr "Warten auf Bereitschaft..."
 msgid "Reservation finished..."
 msgstr "Reservierung abgeschlossen..."
 
+#: labdiscoveryengine/lua/manage_queue_wait.lua
+msgid "Reservation expired while waiting. Please reserve again."
+msgstr "Die Wartezeit ist abgelaufen. Bitte reservieren Sie erneut."
+
+#: labdiscoveryengine/templates/default/user/launch.html
+msgid "Reservation finished"
+msgstr "Reservierung abgeschlossen"
+
+#: labdiscoveryengine/templates/default/user/launch.html
+msgid "Back to laboratories"
+msgstr "Zurück zu den Laboren"
+
 #: labdiscoveryengine/templates/default/user/index.html:113
 msgid "Reservation is ready. Redirecting..."
 msgstr "Reservierung ist bereit. Umleitung..."

@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 
 from labdiscoveryengine.scheduling.asyncio.resource_worker import ResourceWorker, initialize_worker
 from labdiscoveryengine.scheduling.asyncio.healthcheck_worker import ResourceHealthchecksWorker
-from labdiscoveryengine.scheduling.asyncio.redis import is_redis_flushed
+from labdiscoveryengine.scheduling.asyncio.redis import async_lua_scripts, is_redis_flushed
 
 from labdiscoveryengine.utils import lde_config
 import time
@@ -56,6 +56,7 @@ class WorkerAggregator:
                     self.stop()
                     break
 
+                await async_lua_scripts.expire_idle_reservations()
                 await asyncio.sleep(1)
 
         except asyncio.CancelledError:

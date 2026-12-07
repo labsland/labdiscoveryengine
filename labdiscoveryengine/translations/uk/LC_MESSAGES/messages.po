@@ -154,6 +154,18 @@ msgstr "Очікування готовності..."
 msgid "Reservation finished..."
 msgstr "Резервування завершено..."
 
+#: labdiscoveryengine/lua/manage_queue_wait.lua
+msgid "Reservation expired while waiting. Please reserve again."
+msgstr "Час очікування минув. Будь ласка, забронюйте лабораторію знову."
+
+#: labdiscoveryengine/templates/default/user/launch.html
+msgid "Reservation finished"
+msgstr "Резервування завершено"
+
+#: labdiscoveryengine/templates/default/user/launch.html
+msgid "Back to laboratories"
+msgstr "Повернутися до лабораторій"
+
 #: labdiscoveryengine/templates/default/user/index.html:113
 msgid "Reservation is ready. Redirecting..."
 msgstr "Резервування готове. Переадресація..."

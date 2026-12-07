@@ -137,3 +137,20 @@ class DeadlineReplication(unittest.TestCase):
         self.assertEqual(self.script('get_reservation_status.lua', ['legacy'])[:4],
                          ['broken', None, None, None])
         self.assertFalse(self.store.hexists(key, 'deadline_expired'))
+
+    def test_queue_idle_deadline_and_renewal_survive_aof_restart(self):
+        index = 'lde:queue-idle-deadlines'
+        self.store.eval((LUA / 'store_reservation.lua').read_text(), 1, index,
+                        'waiting', '{}', 'lab', 0, 'student', 120, 'resource')
+        initial = self.store.zscore(index, 'waiting')
+        self.assertIsNotNone(initial)
+        self.script('manage_queue_wait.lua', ['poll', 'waiting'])
+        renewed = self.store.zscore(index, 'waiting')
+        self.assertGreater(renewed, initial)
+
+        self.stop()
+        self.start()
+
+        self.assertEqual(self.store.zscore(index, 'waiting'), renewed)
+        self.assertEqual(self.store.hget('lde:reservations:waiting', 'status'), 'pending')
+        self.assertEqual(self.store.lrange('lde:resources:resource:queues:0', 0, -1), ['waiting'])
