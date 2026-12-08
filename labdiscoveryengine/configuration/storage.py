@@ -1,5 +1,6 @@
 import time
 import logging
+import math
 import os
 import pathlib
 import secrets
@@ -279,6 +280,9 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
         except Exception as err:
             raise InvalidConfigurationValueError(f"Invalid laboratories in file {configuration_files[ConfigurationFileNames.laboratories].absolute()}: {err}")
 
+    if {ConfigurationFileNames.resources, ConfigurationFileNames.laboratories} & set(configuration_values):
+        _warn_short_reopen(configuration)
+
     if ConfigurationFileNames.credentials in configuration_values:
         try:
             added_administrators = []
@@ -330,6 +334,37 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
             raise InvalidConfigurationValueError(f"Invalid credentials in file {configuration_files[ConfigurationFileNames.credentials].absolute()}: {err}")
         
     return configuration
+
+def _warn_short_reopen(configuration: StoredConfiguration):
+    """Warn (only) when a resource without a native-idle check may reopen before
+    the longest session of its laboratories could have ended."""
+    log = logging.getLogger(__name__)
+    sessions_of = {}
+    for key, lab in configuration.laboratories.items():
+        try:
+            session = None if lab.max_time is None else float(lab.max_time)
+        except (TypeError, ValueError, OverflowError):
+            session = math.nan
+        if session is not None and not math.isfinite(session):
+            session = None
+            log.warning('%s: max_time %r is not a number of seconds; it is left out of the reopen_after check',
+                        lab.identifier, lab.max_time)
+        sessions_of[key] = session
+    for name, resource in configuration.resources.items():
+        if any(isinstance(check, JsonSuccessHealthcheck) and check.recovery_only for check in resource.healthchecks):
+            continue
+        labs = {key: lab for key, lab in configuration.laboratories.items() if name in lab.resources}
+        sessions = [(sessions_of[key], str(lab.identifier)) for key, lab in labs.items() if sessions_of[key] is not None]
+        if not sessions:
+            continue
+        wait = max(lab.reopen_after for lab in labs.values())  # as the scheduler waits
+        session, longest = max(sessions, key=lambda item: item[0])
+        if wait < session:
+            log.warning(
+                '%s may reopen with an earlier session still open: it waits %g s (reopen_after of %s), '
+                'but sessions of %s last up to %g s', name, wait,
+                ', '.join(sorted(str(lab.identifier) for lab in labs.values())), longest, session)
+
 
 def _parse_healthchecks_config(config: Optional[dict]) -> List[Healthcheck]:
     """

@@ -85,3 +85,6 @@ or without an owner, even one whose session could not be confirmed finished.
 LDE warns when it reopens. With `never` the resource stays withdrawn with a
 warning until its configuration changes (a number of seconds, or a native-idle
 check) and LDE restarts. A restart of LDE starts the wait again.
+When the wait is shorter than the longest `max_time` of those laboratories, LDE
+warns at configuration load that the resource may reopen while an earlier
+session is still open, and keeps starting.

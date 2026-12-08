@@ -142,6 +142,7 @@ Then, various parameters:
        does not wait, and ``never`` keeps them withdrawn until the configuration changes and LDE
        restarts. Default: ``DEFAULT_REOPEN_AFTER`` (600). A resource shared by several
        laboratories uses the largest value.
+       LDE warns at load when that value is shorter than their longest ``max_time``.
    * - ``image``
      - Thumbnail for the lab.
    * - ``resources``
