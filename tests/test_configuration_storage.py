@@ -1,4 +1,5 @@
 import datetime
+import math
 import os
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest import mock
 from flask import Flask
 
 from labdiscoveryengine.data import RobotcheckerHealthcheck
+from labdiscoveryengine.configuration.exc import InvalidConfigurationValueError
 from labdiscoveryengine.configuration.storage import ConfigurationFileNames, get_latest_configuration
 
 
@@ -163,6 +165,30 @@ class ConfigurationStorageTestCase(unittest.TestCase):
             self.assertTrue(config.laboratories["boolean-lab"].bypass_resource_health)
             self.assertIsInstance(config.resources["resource-1"].healthchecks[0], RobotcheckerHealthcheck)
             self.assertEqual(25, config.resources["resource-1"].healthchecks[0].timeout)
+
+    def _laboratories(self, configuration, laboratories):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            (directory / "configuration.yml").write_text(configuration, encoding="utf-8")
+            (directory / "resources.yml").write_text("resource-1:\n  url: http://example.invalid/lab\n  login: lde\n  password: x\n", encoding="utf-8")
+            (directory / "laboratories.yml").write_text(laboratories, encoding="utf-8")
+            (directory / "credentials.yml").write_text("administrators: {}\nexternal: {}\n", encoding="utf-8")
+            app = Flask(__name__)
+            app.config["LABDISCOVERYENGINE_DIRECTORY"] = str(directory)
+            with app.app_context():
+                return {name: lab.reopen_after for name, lab in get_latest_configuration().laboratories.items()}
+
+    def test_reopen_after_takes_seconds_or_never_with_a_global_default(self):
+        labs = "".join(f"{name}:\n  resources: [resource-1]\n{extra}" for name, extra in (
+            ("default", ""), ("empty", "  reopen_after:\n"), ("zero", "  reopen_after: 0\n"),
+            ("seconds", "  reopen_after: 900\n"), ("never", "  reopen_after: never\n")))
+        self.assertEqual(self._laboratories("SECRET_KEY: x\n", labs),
+                         dict(default=600, empty=600, zero=0, seconds=900, never=math.inf))
+        self.assertEqual(self._laboratories("DEFAULT_REOPEN_AFTER: never\n", labs),
+                         dict(default=math.inf, empty=math.inf, zero=0, seconds=900, never=math.inf))
+        for wrong in ("-1", "soon", "true"):
+            with self.assertRaisesRegex(InvalidConfigurationValueError, "reopen_after"):
+                self._laboratories("", f"lab:\n  resources: [resource-1]\n  reopen_after: {wrong}\n")
 
     def test_get_latest_configuration_prunes_removed_entries_on_reload(self):
         with tempfile.TemporaryDirectory() as tmpdir:

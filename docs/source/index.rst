@@ -18,7 +18,6 @@ User's guide
    quickstart
    configuration
    redis_durability
-   lab_recovery
    serial_recovery
    trusted_server_data
    installation_next_steps

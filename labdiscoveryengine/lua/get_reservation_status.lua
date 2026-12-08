@@ -24,7 +24,9 @@ local reservation_key = "lde:reservations:" .. reservation_id
 local status = redis.call("hget", reservation_key, "status")
 message = redis.call("hget", reservation_key, "message")
 
-if redis.call('hexists', reservation_key, 'recovery_interrupted') == 1 then
+-- Sessions and queues are never recovered across Redis generations.
+if status and status ~= 'finished' and status ~= 'broken' and status ~= 'unavailable' and
+   redis.call('hget', reservation_key, 'generation') ~= string.match(redis.call('INFO', 'server'), 'run_id:(%x+)') then
     return {'broken', false, false, false, 'Laboratory restarted; please reserve again', false}
 end
 

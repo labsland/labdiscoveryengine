@@ -10,8 +10,7 @@ import re
 
 ACQUIRE = """
 for _, base in ipairs(KEYS) do
-    if redis.call('exists', base .. ':recovery-hold', base .. ':maintenance',
-                  base .. ':assigned', base .. ':health-probe') > 0 then
+    if redis.call('exists', base .. ':maintenance', base .. ':assigned') > 0 then
         return 0
     end
     for _, priority in ipairs(redis.call('zrange', base .. ':queues:priorities', 0, -1)) do
@@ -22,26 +21,6 @@ for _, base in ipairs(KEYS) do
     redis.call('set', base .. ':maintenance', ARGV[1])
 end
 return 1
-"""
-
-BEGIN_PROBE = """
-local info = redis.call('info', 'server')
-local run_id = string.match(info, 'run_id:([^\\r\\n]+)')
-if run_id ~= ARGV[2] or redis.call('get', 'lde:running') ~= 'true' then return 0 end
-if redis.call('exists', KEYS[1] .. ':maintenance', KEYS[1] .. ':recovery-hold') > 0 then return 0 end
-return redis.call('set', KEYS[1] .. ':health-probe', ARGV[1], 'NX') and 1 or 0
-"""
-
-END_PROBE = """
-if redis.call('get',KEYS[1] .. ':health-probe') ~= ARGV[1] then return 0 end
-return redis.call('del',KEYS[1] .. ':health-probe')
-"""
-
-CHECK_PROBE = """
-local run_id = string.match(redis.call('info','server'), 'run_id:([^\\r\\n]+)')
-if run_id ~= ARGV[2] or redis.call('get','lde:running') ~= 'true' then return 0 end
-if redis.call('exists',KEYS[1] .. ':maintenance',KEYS[1] .. ':recovery-hold') > 0 then return 0 end
-return redis.call('get',KEYS[1] .. ':health-probe') == ARGV[1] and 1 or 0
 """
 
 RELEASE = """

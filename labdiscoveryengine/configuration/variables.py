@@ -9,15 +9,18 @@ class Config:
     THEME: str = os.environ.get('THEME') or 'default'
     SECRET_KEY: str = os.environ.get('SECRET_KEY') or 'secret'
 
-    LAB_RECOVERY_STATE_FILE: Optional[str] = os.environ.get('LAB_RECOVERY_STATE_FILE')
     REDIS_URL: str = os.environ.get('REDIS_URL') or 'redis://localhost:6379/0'
     SERIAL_RECOVERY_STATE_DIR: Optional[str] = os.environ.get('SERIAL_RECOVERY_STATE_DIR')
     SERIAL_RECOVERY_RESOURCES: str = os.environ.get('SERIAL_RECOVERY_RESOURCES') or ''
 
     # Independent of backend replies; starts at atomic resource assignment.
     RESERVATION_INITIALIZATION_TIMEOUT: float = float(os.environ.get('RESERVATION_INITIALIZATION_TIMEOUT') or '300')
-    RESERVATION_QUEUE_IDLE_TIMEOUT: float = float(os.environ.get('RESERVATION_QUEUE_IDLE_TIMEOUT') or '120')
+    # Seconds a queued request survives without a status poll; 0 keeps it until it is served or cancelled.
+    RESERVATION_QUEUE_IDLE_TIMEOUT: float = float(os.environ.get('RESERVATION_QUEUE_IDLE_TIMEOUT') or '0')
     DEFAULT_MAX_TIME: float = float(os.environ.get('DEFAULT_MAX_TIME') or '300')
+    # Seconds a resource that cannot prove itself free (no native-idle check) stays
+    # withdrawn before its checks count, or 'never'. Laboratories override it with reopen_after.
+    DEFAULT_REOPEN_AFTER: str = os.environ.get('DEFAULT_REOPEN_AFTER') or '600'
     DEFAULT_RESOURCE_LOGIN: Optional[str] = os.environ.get('DEFAULT_RESOURCE_LOGIN')
     DEFAULT_RESOURCE_PASSWORD: Optional[str] = os.environ.get('DEFAULT_RESOURCE_PASSWORD')
     DEFAULT_LAB_VISIBILITY: str = os.environ.get('DEFAULT_LAB_VISIBILITY') or 'public'

@@ -39,21 +39,5 @@ def read_pending_journals(folder):
     return pending
 
 
-def read_probe_journals(folder):
-    """A completed client request may outlive its scheduler process/Redis."""
-    directory = Path(folder)
-    if not directory.is_absolute() or not directory.is_dir() or directory.is_symlink():
-        raise ValueError('Invalid probe journal directory')
-    records = []
-    for path in directory.glob('*.probe'):
-        if path.is_symlink(): raise ValueError('Probe journal symlink refused')
-        state = json.loads(path.read_text())
-        _validate(state['resource'], state['owner'])
-        if path.name != state['resource'] + '.probe' or state['phase'] not in ('running', 'closed'):
-            raise ValueError('Invalid probe journal')
-        records.append(state)
-    return records
-
-
 if __name__ == '__main__':
     raise SystemExit('Serial recovery CLI moved to a deployment adapter; update the service invocation.')

@@ -59,6 +59,14 @@ class ResourceKeys:
     def maintenance(self) -> str:
         return f"{self.base()}:maintenance"
 
+    def verified(self) -> str:
+        """Redis run ID of the generation in which the laboratory last proved the resource free."""
+        return f"{self.base()}:verified"
+
+    def failures(self) -> str:
+        """Automatic reopenings since the last cleanly finished session."""
+        return f"{self.base()}:failures"
+
     def health(self) -> str:
         return f"{self.base()}:health"
     

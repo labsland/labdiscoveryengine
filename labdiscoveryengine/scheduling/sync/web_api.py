@@ -4,11 +4,10 @@ Methods that should be called from the web interface (not running in asyncio, an
 
 import datetime
 import json
-import os
 import time
 from typing import List, Dict, Optional
 
-from flask import Flask, current_app, has_app_context
+from flask import Flask, current_app
 from flask_redis import FlaskRedis
 
 from labdiscoveryengine.scheduling.keys import ReservationKeys, ResourceKeys, UserKeys
@@ -21,6 +20,10 @@ from ..redis_scripts import ScriptNames, SCRIPT_FILES
 from labdiscoveryengine.utils import is_mongo_active, lde_config
 
 redis_store = FlaskRedis(decode_responses=True)
+
+
+class GenerationChanged(Exception):
+    """The reservation Redis restarted after admission: nothing was stored."""
 
 
 class SyncLuaScripts:
@@ -54,9 +57,10 @@ class SyncLuaScripts:
                 script_content = f.read()
                 self._SCRIPT_INSTANCES[script_name] = redis_store.register_script(script_content)
 
-    def store_reservation(self, reservation_request: ReservationRequest):
+    def store_reservation(self, reservation_request: ReservationRequest, generation: str = ''):
         """
-        Stores a reservation in the redis database in a single transaction
+        Stores a reservation in the redis database in a single transaction,
+        only in the given Redis generation (run ID), if any.
         """
         reservation_id = reservation_request.identifier
         reservation_metadata = json.dumps(reservation_request.todict())
@@ -66,11 +70,12 @@ class SyncLuaScripts:
         user_identifier = reservation_request.user_identifier
 
         idle_timeout = current_app.config['RESERVATION_QUEUE_IDLE_TIMEOUT']
-        args = [reservation_id, reservation_metadata, laboratory, priority, user_identifier, idle_timeout]
+        args = [reservation_id, reservation_metadata, laboratory, priority, user_identifier, idle_timeout, generation]
         # resources is passed as a list after
         args.extend(resources)
 
-        self._run_lua_script(ScriptNames.store_reservation, keys=[ReservationKeys.queue_idle_deadlines], args=args)
+        if not self._run_lua_script(ScriptNames.store_reservation, keys=[ReservationKeys.queue_idle_deadlines], args=args):
+            raise GenerationChanged()
 
     def update_queue_wait(self, action: str, reservation_id: str) -> int:
         return self._run_lua_script(ScriptNames.manage_queue_wait, args=[action, reservation_id])
@@ -104,17 +109,12 @@ def initialize_web(app: Flask):
     """
     Initializes the web interface
     """
-    if os.environ.get('LAB_RECOVERY_MANAGED') == '1':
-        if not app.config.get('LAB_RECOVERY_STATE_FILE'):
-            raise RuntimeError('Managed scheduler requires a recovery receipt')
-        from labdiscoveryengine.recovery.redis_connection import FencedRedisProvider
-        redis_store.provider_class = FencedRedisProvider
     redis_store.init_app(app)
 
     sync_lua_scripts.initialize_web_lua_scripts()
     
 
-def add_reservation(reservation_request: ReservationRequest) -> ReservationStatus:
+def add_reservation(reservation_request: ReservationRequest, generation: str = '') -> ReservationStatus:
     validate_request(reservation_request, config=lde_config)
     candidate_resources = list(reservation_request.resources)
     if reservation_request.features:
@@ -128,21 +128,6 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
                 feature_filtered_resources.append(resource_name)
         candidate_resources = feature_filtered_resources
 
-    recovery_file = current_app.config.get('LAB_RECOVERY_STATE_FILE') if has_app_context() else None
-    if recovery_file:
-        from pathlib import Path
-        try:
-            from labdiscoveryengine.recovery.state import trusted_read
-            recovery = trusted_read(recovery_file)
-            candidate_resources = [name for name in candidate_resources
-                if recovery.get('phase') == 'managed' and recovery.get('scheduler_identity') and
-                   recovery.get('resources', {}).get(name, {}).get('phase') == 'ready']
-        except (OSError, ValueError, TypeError):
-            candidate_resources = []
-        if not candidate_resources:
-            _store_terminal_reservation(reservation_request, ReservationKeys.states.broken,
-                                        'Laboratory recovering; please reserve again')
-            return sync_lua_scripts.get_reservation_status(reservation_request.identifier)
     laboratory = lde_config.laboratories[reservation_request.laboratory]
     if not laboratory.bypass_resource_health:
         broken_health = []
@@ -209,7 +194,7 @@ def add_reservation(reservation_request: ReservationRequest) -> ReservationStatu
             "end_reservation": None,
         })
 
-    sync_lua_scripts.store_reservation(reservation_request)
+    sync_lua_scripts.store_reservation(reservation_request, generation)
     return sync_lua_scripts.get_reservation_status(reservation_request.identifier)
 
 

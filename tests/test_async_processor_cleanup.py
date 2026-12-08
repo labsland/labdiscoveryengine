@@ -39,6 +39,17 @@ from labdiscoveryengine.scheduling.asyncio.processor import ResourceReservationP
 from labdiscoveryengine.scheduling.keys import ReservationKeys, ResourceKeys
 
 
+RUN_ID = 'run-1'
+
+
+def own(store, processor, **record):
+    """The processor owns its verified resource in the current generation."""
+    store.values[processor.resource_keys.assigned()] = processor.reservation_id
+    store.values[processor.resource_keys.verified()] = RUN_ID
+    store.values[processor.reservation_keys.base()] = dict(record, generation=RUN_ID)
+    processor.generation = RUN_ID
+
+
 class FakeAsyncRedis:
     def __init__(self):
         self.values = {}
@@ -73,18 +84,34 @@ class FakeAsyncRedis:
     async def persist(self, key):
         return int(key in self.values)
 
+    async def info(self, section):
+        return {'run_id': RUN_ID}
+
     async def eval(self, script, count, *args):
-        key, owner = args[0], args[count]
-        value = self.values.get(key)
-        if value == owner or value == {'reservation_id': owner}:
-            if script == processor_module.QUARANTINE_OWNER:
-                fields = args[count+1:]
-                self.values.setdefault(args[1], {}).update(zip(fields[::2], fields[1::2]))
-                return 1
-            if "'persist'" in script:
-                return 1
-            return await self.delete(key)
-        return 0
+        """Emulates the generation-guarded HOLD and TRANSITION scripts."""
+        keys, argv = args[:count], args[count:]
+        base, reservation = keys[0], keys[1]
+        assigned = self.values.get(base + ':assigned')
+        if script == processor_module.HOLD:
+            if assigned != argv[0]:
+                return 0
+            self.values.pop(base + ':verified', None)
+            self.values.setdefault(reservation, {}).update(zip(argv[1::2], argv[2::2]))
+            return 1
+        generation, owner, action = argv[:3]
+        if generation != RUN_ID or self.values.get(base + ':verified') != RUN_ID or assigned != owner:
+            return 0
+        record = self.values.setdefault(reservation, {})
+        if action == 'claim':
+            if 'start_attempted' in record:
+                return -1
+            record['start_attempted'] = '1'
+        for field, value in zip(argv[3::2], argv[4::2]):
+            if action != 'once' or field not in record:
+                record[field] = value
+        if action == 'release':
+            self.values.pop(base + ':assigned')
+        return 1
 
     def pipeline(self):
         store = self
@@ -126,7 +153,8 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
     async def test_missing_owned_metadata_never_releases_without_cleanup(self):
         store=FakeAsyncRedis(); processor=build_processor()
         processor.client=FakeClient([-1])
-        owner=processor.resource_keys.assigned(); store.values[owner]=processor.reservation_id
+        owner=processor.resource_keys.assigned(); own(store, processor)
+        del store.values[processor.reservation_keys.base()]
         with patch.object(processor_module,'aioredis_store',store):
             await processor.finish(None,'known-session')
         self.assertIn(owner,store.values)
@@ -139,8 +167,8 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         from tests.test_scheduling_health import _reservation_request
         store=FakeAsyncRedis(); processor=build_processor()
         key=ReservationKeys(processor.reservation_id).base()
-        store.values[key]=dict(status='cancelling',session_id='existing-session',
-                               start_attempted='1',metadata=json.dumps(_reservation_request(['resource-1']).todict()))
+        own(store, processor, status='cancelling',session_id='existing-session',
+            start_attempted='1',metadata=json.dumps(_reservation_request(['resource-1']).todict()))
         client=AsyncMock()
         with patch.object(processor_module,'aioredis_store',store), \
              patch.object(processor_module,'is_mongo_active',return_value=False), \
@@ -152,8 +180,8 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
     async def test_old_processor_cannot_release_another_owner(self):
         store=FakeAsyncRedis(); processor=build_processor()
         owner=ResourceKeys(processor.resource.identifier).assigned()
-        store.values[owner]='new-reservation'
-        with patch.object(processor_module,'aioredis_store',store),patch.object(processor_module,'is_mongo_active',return_value=False):
+        own(store, processor, status='finished'); store.values[owner]='new-reservation'
+        with self.assertRaises(processor_module.OwnershipLost), patch.object(processor_module,'aioredis_store',store),patch.object(processor_module,'is_mongo_active',return_value=False):
             await processor.deassign(None)
         self.assertEqual(store.values[owner],'new-reservation')
 
@@ -163,11 +191,12 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         processor.client = type('Client', (), {'start': AsyncMock(side_effect=TimeoutError('lost response'))})()
         owner = ResourceKeys(processor.resource.identifier).assigned()
         key = ReservationKeys(processor.reservation_id).base()
-        store.values[owner] = 'reservation-1'
+        own(store, processor, status='pending')
         with patch.object(processor_module, 'aioredis_store', store):
             from tests.test_scheduling_health import _reservation_request
             await processor.initialize_laboratory(_reservation_request(['resource-1']))
         self.assertIn(owner, store.values)
+        self.assertNotIn(processor.resource_keys.verified(), store.values)
         self.assertEqual(store.values[key]['reconciliation_required'], '1')
         self.assertEqual(store.values[key]['status'], 'broken')
         processor.client.start.assert_awaited_once()
@@ -175,8 +204,7 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
     async def test_stale_pending_cannot_repeat_an_attempted_start(self):
         from unittest.mock import AsyncMock
         store=FakeAsyncRedis();processor=build_processor()
-        store.values[processor.reservation_keys.base()]=dict(status='pending',start_attempted='1')
-        store.values[processor.resource_keys.assigned()]=processor.reservation_id
+        own(store, processor, status='pending',start_attempted='1')
         processor.client=type('Client',(),{'start':AsyncMock()})()
         with patch.object(processor_module,'aioredis_store',store):
             await processor.initialize_laboratory(None)
@@ -188,8 +216,7 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         store = FakeAsyncRedis(); processor = build_processor()
         owner = ResourceKeys(processor.resource.identifier).assigned()
         key = ReservationKeys(processor.reservation_id).base()
-        store.values[owner] = 'reservation-1'
-        store.values[key] = dict(status='cancelling', start_attempted='1')
+        own(store, processor, status='cancelling', start_attempted='1')
         with patch.object(processor_module, 'aioredis_store', store):
             await processor.finish(None, None)
         self.assertIn(owner, store.values)
@@ -200,7 +227,7 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         processor.client = FakeClient(['bad'])
         owner = ResourceKeys(processor.resource.identifier).assigned()
         key = ReservationKeys(processor.reservation_id).base()
-        store.values[owner] = 'reservation-1'; store.values[key] = dict(status='ready')
+        own(store, processor, status='ready')
         with patch.object(processor_module, 'aioredis_store', store):
             await processor.finish(None, 'session-1')
         self.assertIn(owner, store.values)
@@ -216,8 +243,7 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         processor.client = FakeClient([2, -1])
         reservation_key = ReservationKeys(processor.reservation_id).base()
         resource_key = ResourceKeys(processor.resource.identifier).assigned()
-        store.values[reservation_key] = {ReservationKeys.parameters.status: ReservationKeys.states.ready}
-        store.values[resource_key] = {"reservation_id": processor.reservation_id}
+        own(store, processor, status=ReservationKeys.states.ready)
         sleeps = []
 
         async def fake_sleep(seconds):
@@ -240,8 +266,7 @@ class AsyncProcessorCleanupTest(unittest.IsolatedAsyncioTestCase):
         processor.max_cleanup_finish_attempts = 2
         reservation_key = ReservationKeys(processor.reservation_id).base()
         resource_key = ResourceKeys(processor.resource.identifier).assigned()
-        store.values[reservation_key] = {ReservationKeys.parameters.status: ReservationKeys.states.ready}
-        store.values[resource_key] = {"reservation_id": processor.reservation_id}
+        own(store, processor, status=ReservationKeys.states.ready)
 
         async def fake_sleep(_seconds):
             return None

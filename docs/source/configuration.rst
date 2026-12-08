@@ -55,6 +55,9 @@ not a disposable cache. See :doc:`redis_durability` for the recovery contract.
    * - ``DEFAULT_LAB_VISIBILITY``
      - The default visibility of the laboratories. Can be ``public`` or ``private``.
      - ``public``
+   * - ``DEFAULT_REOPEN_AFTER``
+     - Default ``reopen_after`` of every laboratory: seconds, or ``never``. Default: 600.
+     - ``600``
    * - ``INSTITUTION_LOGO``
      - The URL to the institution's logo or image.
      - ``https://labsland.com/pub/lde/labsland-logo-long.png``
@@ -108,6 +111,7 @@ An example is:
         - liquids
       category: Physics # optional
       max_time: 300 # optional, maximum time users can use the lab, in seconds
+      reopen_after: 600 # optional, seconds or never; see below
       image: https://labsland.com/pub/labs/file-cd0988-buoyancy_thumb.jpg # optional
       resources: # alternatively you can put them inline: dummy-1, dummy-2
         - arch-1
@@ -131,6 +135,13 @@ Then, various parameters:
      - The labs category to which this lab belongs.
    * - ``max_time``
      - Maximum time that users can use the lab, in seconds, in a single session.
+   * - ``reopen_after``
+     - Only for resources without a native-idle check (see ``docs/idle-readiness-health.md``).
+       After a failure that LDE cannot confirm cleaned up, or a restart of the reservation Redis,
+       its resources stay withdrawn this many seconds before their health checks count; ``0``
+       does not wait, and ``never`` keeps them withdrawn until the configuration changes and LDE
+       restarts. Default: ``DEFAULT_REOPEN_AFTER`` (600). A resource shared by several
+       laboratories uses the largest value.
    * - ``image``
      - Thumbnail for the lab.
    * - ``resources``

@@ -33,9 +33,12 @@ class MaintenanceRedis(unittest.TestCase):
         self.resource = 'board-1'; self.base = 'lde:resources:board-1'
     def tearDown(self):
         self.r.close(); self.proc.terminate(); self.proc.wait(timeout=5); self.tmp.cleanup()
-    def queue(self, resource=None, reservation='student'):
+    def queue(self, resource=None, reservation='student', verified=True):
         base = f'lde:resources:{resource}' if resource else self.base
-        self.r.hset(f'lde:reservations:{reservation}', mapping={'status': 'pending', 'metadata': '{}'})
+        run_id = self.r.info('server')['run_id']
+        if verified:
+            self.r.set(base + ':verified', run_id)
+        self.r.hset(f'lde:reservations:{reservation}', mapping={'status': 'pending', 'metadata': '{}', 'generation': run_id})
         self.r.zadd(base + ':queues:priorities', {'1': 1})
         self.r.rpush(base + ':queues:1', reservation)
     def assign(self): return self.r.eval(ASSIGN, 0, self.resource)
@@ -85,15 +88,14 @@ class MaintenanceRedis(unittest.TestCase):
             if acquired:
                 self.assertEqual(self.r.lrange(self.base + ':queues:1', 0, -1), ['student'])
             else: self.assertEqual(assigned, 'student')
-    def test_old_redis_generation_cannot_admit_even_if_markers_were_lost(self):
-        self.queue(); self.r.set('lde:running', 'true')
-        self.assertIsNone(self.r.eval(ASSIGN, 0, self.resource, '0'*40))
+    def test_resource_unverified_in_this_generation_never_admits(self):
+        self.queue(verified=False)
+        self.assertIsNone(self.assign())
+        self.r.set(self.base + ':verified', '0' * 40)  # verified by a previous Redis generation
+        self.assertIsNone(self.assign())
         self.assertEqual(self.r.lrange(self.base + ':queues:1', 0, -1), ['student'])
-        self.assertEqual(self.r.eval(ASSIGN, 0, self.resource, self.r.info('server')['run_id']), 'student')
-    def test_flushed_running_marker_blocks_recovery_enabled_admission(self):
-        self.queue()
-        self.assertIsNone(self.r.eval(ASSIGN, 0, self.resource, self.r.info('server')['run_id']))
-        self.assertEqual(self.r.lrange(self.base + ':queues:1', 0, -1), ['student'])
+        self.r.set(self.base + ':verified', self.r.info('server')['run_id'])
+        self.assertEqual(self.assign(), 'student')
     def test_invalid_identifiers_never_write(self):
         for name, owner in [('bad:resource', self.owner), (self.resource, ''), (self.resource, '../owner')]:
             with self.assertRaises(ValueError): m.acquire(self.r, name, owner)
@@ -109,7 +111,7 @@ class MaintenanceRedis(unittest.TestCase):
     def test_group_acquisition_preserves_a_busy_member_and_leaves_peers_unlocked(self):
         colleague = 'board-2'
         base = f'lde:resources:{colleague}'
-        for suffix in ('assigned', 'maintenance', 'recovery-hold', 'health-probe'):
+        for suffix in ('assigned', 'maintenance'):
             with self.subTest(suffix=suffix):
                 key = f'{base}:{suffix}'
                 self.r.set(key, 'existing')

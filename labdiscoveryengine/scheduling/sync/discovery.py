@@ -15,12 +15,13 @@ def discover_resources(laboratory):
     # unbounded work. This limit is intentionally well above ordinary lab pools.
     if len(names) > 1000:
         raise ValueError("Laboratory inventory exceeds discovery limit")
+    run_id = redis_store.info('server')['run_id']
     pipe = redis_store.pipeline(transaction=True)
     for name in names:
         pipe.get(ResourceKeys(name).assigned())
         pipe.hgetall(ResourceKeys(name).health())
         pipe.get(ResourceKeys(name).maintenance())
-        pipe.get('lde:resources:' + name + ':recovery-hold')
+        pipe.get(ResourceKeys(name).verified())
     snapshots = pipe.execute()
     owners = [snapshots[i * 4] for i in range(len(names))]
     pipe = redis_store.pipeline(transaction=True)
@@ -31,13 +32,15 @@ def discover_resources(laboratory):
     resources = []
     for offset, name in enumerate(names):
         resource = lde_config.resources[name]
-        assigned, health, maintenance, recovering = snapshots[offset * 4:offset * 4 + 4]
+        assigned, health, maintenance, verified = snapshots[offset * 4:offset * 4 + 4]
         owner = next(owner_records) if assigned else None
         health_status = health.get('status', 'unknown')
         # No assignment is NOT proof of idle after Redis/worker loss. Present
         # unknown, leaving admission/ownership to the existing scheduler.
         quarantined = assigned and (not owner or owner.get('reconciliation_required') or owner.get('status') == 'broken')
-        state = 'unavailable' if health_status == 'broken' or quarantined or maintenance or recovering else ('in_use' if assigned else 'unknown')
+        # The same rule as assignment: unverified in this Redis generation means unavailable.
+        withdrawn = verified != run_id
+        state = 'unavailable' if health_status == 'broken' or quarantined or maintenance or withdrawn else ('in_use' if assigned else 'unknown')
         resources.append(dict(id=name, label=name, features=sorted(resource.features),
                               state=state, health=health_status,
                               health_checked_at=health.get('checked_at')))

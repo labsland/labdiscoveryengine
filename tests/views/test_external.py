@@ -78,6 +78,7 @@ class ExternalTestCase(unittest.TestCase):
         add.return_value = ReservationStatus(status='queued', reservation_id='reservation-1', position=0)
         data = dict(laboratory='dummy', resources=['fpga-1'], userIdentifier='tester',
                     backUrl='https://example.invalid', requestId='request-1234567890123')
+        store.info.return_value = {'run_id': 'run-1'}
         store.eval.return_value = 1
         response = self.client.post('/external/v1/reservations/', headers=self._auth_headers(), json=data)
         self.assertEqual(response.status_code, 200)
@@ -95,6 +96,22 @@ class ExternalTestCase(unittest.TestCase):
         store.eval.return_value = -2
         response = self.client.post('/external/v1/reservations/', headers=self._auth_headers(), json=data)
         self.assertEqual(response.status_code, 409); add.assert_called_once()
+
+        # After a Redis restart the same requestId never reuses the old reservation ID.
+        store.info.return_value = {'run_id': 'run-2'}
+        store.eval.return_value = 1
+        response = self.client.post('/external/v1/reservations/', headers=self._auth_headers(), json=data)
+        self.assertEqual(response.status_code, 200); self.assertEqual(add.call_count, 2)
+        first, second = (call.kwargs['reservation_request'].identifier for call in add.call_args_list)
+        self.assertNotEqual(first, second)
+        self.assertEqual([call.kwargs['generation'] for call in add.call_args_list], ['run-1', 'run-2'])
+
+        # Redis restarted between admission and storage: nothing was stored, the client retries.
+        from labdiscoveryengine.scheduling.sync.web_api import GenerationChanged
+        add.side_effect = GenerationChanged()
+        response = self.client.post('/external/v1/reservations/', headers=self._auth_headers(),
+                                    json=dict(data, requestId='request-abcdefghijklmnop'))
+        self.assertEqual(response.status_code, 503)
 
     @patch("labdiscoveryengine.views.external.add_reservation")
     def test_create_reservation_rejects_unknown_resource(self, add_reservation):

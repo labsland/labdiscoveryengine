@@ -79,10 +79,10 @@ release. They use vendor-neutral fake resources, not live equipment.
 
 ## Queue inactivity
 
-New requests can wait up to one hour before assignment. During that time, each
-authenticated status GET renews a queue inactivity deadline, which defaults to
-120 seconds (`RESERVATION_QUEUE_IDLE_TIMEOUT`). Poll more frequently than the
-configured limit. Set it to `0` to keep only the one-hour limit for new requests.
+New requests can wait up to one hour before assignment. Optionally, each
+authenticated status GET renews a queue inactivity deadline of
+`RESERVATION_QUEUE_IDLE_TIMEOUT` seconds (disabled with the default `0`, which
+keeps only the one-hour limit). When enabled, poll more frequently than it.
 A request that stops polling is removed from all its candidate queues and
 reports `finished` with an expiry message until the original request record
 expires. An idempotent POST replay does not renew the deadline.

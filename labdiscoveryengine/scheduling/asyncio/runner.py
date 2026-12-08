@@ -2,13 +2,16 @@ import signal
 import asyncio
 import logging
 
+import redis.exceptions
+
 from typing import Dict
 
 logger = logging.getLogger(__name__)
 
 from labdiscoveryengine.scheduling.asyncio.resource_worker import ResourceWorker, initialize_worker
 from labdiscoveryengine.scheduling.asyncio.healthcheck_worker import ResourceHealthchecksWorker
-from labdiscoveryengine.scheduling.asyncio.redis import async_lua_scripts, is_redis_flushed
+from labdiscoveryengine.scheduling.asyncio import redis as scheduler_redis
+from labdiscoveryengine.scheduling.asyncio.redis import aioredis_store, async_lua_scripts, reapply_maintenance
 
 from labdiscoveryengine.utils import lde_config
 import time
@@ -32,31 +35,13 @@ class WorkerAggregator:
         self.stopped = False
         try:
             while not self.stopping:
-                for resource in lde_config.resources:
-                    if resource not in self.resource_workers:
-                        self.resource_workers[resource] = ResourceWorker(resource)
-                        await self.resource_workers[resource].start()
-                        self.healthcheck_workers[resource] = ResourceHealthchecksWorker(resource)
-                        await self.healthcheck_workers[resource].start()
-                    
-                    elif not self.resource_workers[resource].running() and not self.stopping:
-                        logger.info(f"Resource {resource} was stopped. Restarting it...")
-                        await self.resource_workers[resource].start()
-
-                for resource in list(self.resource_workers):
-                    if resource not in lde_config.resources:
-                        await self.resource_workers[resource].stop()
-                        await self.healthcheck_workers[resource].stop()
-                        del self.resource_workers[resource]
-                        del self.healthcheck_workers[resource]
-
-                flushed = await is_redis_flushed()
-                if flushed:
-                    logger.error("Redis has been flushed. It might have been restarted, but the database now is inconsistent. Stopping worker")
-                    self.stop()
-                    break
-
-                await async_lua_scripts.expire_idle_reservations()
+                try:
+                    await self.step()
+                except (redis.exceptions.ConnectionError, redis.exceptions.BusyLoadingError) as err:
+                    logger.warning("Reservation Redis unavailable (%s); retrying", err)
+                except Exception:
+                    # Resources stay withdrawn until a step completes for this generation.
+                    logger.error("Scheduler step failed; retrying", exc_info=True)
                 await asyncio.sleep(1)
 
         except asyncio.CancelledError:
@@ -71,6 +56,45 @@ class WorkerAggregator:
                 await self.healthcheck_workers[resource].stop()
 
             self.stopped = True
+
+    async def follow_generation(self):
+        """Every Redis start is a new generation: retire old work before any resource reopens."""
+        run_id = (await aioredis_store.info('server'))['run_id']
+        if run_id == scheduler_redis.current_generation:
+            return
+        if scheduler_redis.current_generation:
+            logger.error("Reservation Redis restarted (generation %s, previously %s). Interrupted sessions and "
+                         "queues end; each resource reopens when its laboratory confirms it is free.",
+                         run_id, scheduler_redis.current_generation)
+        # Cancelling closes the old processors' laboratory requests.
+        for worker in self.resource_workers.values():
+            await worker.stop()
+        await reapply_maintenance()
+        scheduler_redis.current_generation = run_id
+
+    async def step(self):
+        await self.follow_generation()
+        for resource in lde_config.resources:
+            if resource not in self.resource_workers:
+                self.resource_workers[resource] = ResourceWorker(resource)
+                await self.resource_workers[resource].start()
+                self.healthcheck_workers[resource] = ResourceHealthchecksWorker(resource)
+                await self.healthcheck_workers[resource].start()
+            
+            elif not self.resource_workers[resource].running() and not self.stopping:
+                logger.info(f"Resource {resource} was stopped. Restarting it...")
+                await self.resource_workers[resource].start()
+            if not self.healthcheck_workers[resource].task or self.healthcheck_workers[resource].task.done():
+                await self.healthcheck_workers[resource].start()
+
+        for resource in list(self.resource_workers):
+            if resource not in lde_config.resources:
+                await self.resource_workers[resource].stop()
+                await self.healthcheck_workers[resource].stop()
+                del self.resource_workers[resource]
+                del self.healthcheck_workers[resource]
+
+        await async_lua_scripts.expire_idle_reservations()
 
     def start(self):
         self.task = asyncio.create_task(self.run())

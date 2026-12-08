@@ -1,4 +1,5 @@
 import time
+import logging
 import os
 import pathlib
 import secrets
@@ -15,33 +16,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 from labdiscoveryengine.configuration.exc import ConfigurationDirectoryNotFoundError, ConfigurationFileNotFoundError, InvalidConfigurationFoundError, InvalidConfigurationValueError, InvalidLaboratoryConfigurationError, InvalidUsernameConfigurationError
 
-from ..data import Administrator, Camera, ExpiredSessionRecovery, ExternalUser, Healthcheck, HttpHealthcheck, ImageCamera, Laboratory, Resource, RobotcheckerHealthcheck, JsonSuccessHealthcheck
-
-
-def _expired_session_recovery(resource_identifier, resource_data, healthchecks):
-    if 'expired_session_recovery' not in resource_data:
-        return None
-    settings = resource_data['expired_session_recovery']
-    if not isinstance(settings, dict):
-        raise InvalidConfigurationValueError('expired_session_recovery must be a mapping')
-    grace = settings.get('grace_seconds', 600)
-    if (grace == 'infinite' and set(settings) == {'grace_seconds'}
-            and not resource_data.get('recover_rejected_starts')):
-        return ExpiredSessionRecovery(None)
-    if type(grace) is not int or grace < 0:
-        raise InvalidConfigurationValueError('grace_seconds must be a nonnegative integer or infinite')
-    if (set(settings) - {'grace_seconds', 'checker_laboratory', 'readiness_check', 'checker_check'}
-            or resource_data.get('recover_rejected_starts')):
-        raise InvalidConfigurationValueError(f'{resource_identifier}: incompatible expired session recovery settings')
-    laboratory = settings.get('checker_laboratory')
-    checks = {check.identifier: check for check in healthchecks}
-    readiness = checks.get(settings.get('readiness_check'))
-    checker = checks.get(settings.get('checker_check'))
-    if (not isinstance(laboratory, str) or not laboratory
-            or not isinstance(readiness, JsonSuccessHealthcheck) or not readiness.idle_only
-            or not isinstance(checker, RobotcheckerHealthcheck)):
-        raise InvalidConfigurationValueError(f'{resource_identifier}: recovery requires a checker laboratory, idle readiness and robot checker')
-    return ExpiredSessionRecovery(grace, laboratory, readiness, checker)
+from ..data import Administrator, Camera, ExternalUser, Healthcheck, HttpHealthcheck, ImageCamera, Laboratory, Resource, RobotcheckerHealthcheck, JsonSuccessHealthcheck, reopen_after_seconds
 
 
 # Define a custom representer for OrderedDict
@@ -238,11 +213,11 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     if not isinstance(resource_feature, str):
                         raise InvalidConfigurationValueError(f"Resource {resource_identifier} has an invalid feature (must be str): {resource_feature}")
 
-                recover_rejected = resource_data.get('recover_rejected_starts', False)
-                if not isinstance(recover_rejected, bool):
-                    raise InvalidConfigurationValueError('recover_rejected_starts must be boolean')
-                if recover_rejected and not any(isinstance(c, JsonSuccessHealthcheck) for c in resource_healthchecks):
-                    raise InvalidConfigurationValueError(f'{resource_identifier}: recovery requires a passive json-success probe')
+                for retired in ('recover_rejected_starts', 'expired_session_recovery'):
+                    if retired in resource_data:
+                        # Replaced by the single reopening rule; kept loadable for existing files.
+                        logging.getLogger(__name__).warning('%s: %s is ignored; resources reopen when '
+                            'their laboratory proves them free', resource_identifier, retired)
                 configuration.resources[resource_identifier] = Resource(
                     identifier=resource_identifier,
                     url=resource_url,
@@ -251,9 +226,6 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     features=resource_features,
                     healthchecks=resource_healthchecks,
                     cameras=resource_cameras,
-                    recover_rejected_starts=recover_rejected,
-                    expired_session_recovery=_expired_session_recovery(
-                        resource_identifier, resource_data, resource_healthchecks),
                     api=resource_api
                 )
                 
@@ -282,6 +254,7 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     resources.add(raw_resource)
                     features.update(configuration.resources[raw_resource].features)
 
+                reopen_after = laboratory_data.get('reopen_after')
                 laboratories[identifier] = Laboratory(
                     identifier=identifier,
                     display_name=laboratory_data.get('display_name') or identifier,
@@ -293,6 +266,8 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     features=features,
                     image=laboratory_data.get('image', ''),
                     bypass_resource_health=bool(laboratory_data.get('bypass_resource_health', False)),
+                    reopen_after=reopen_after_seconds(get_config('DEFAULT_REOPEN_AFTER') if reopen_after is None
+                                                      else reopen_after),
                 )
                 configuration.laboratories[identifier] = laboratories[identifier]
 
@@ -354,17 +329,6 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
         except Exception as err:
             raise InvalidConfigurationValueError(f"Invalid credentials in file {configuration_files[ConfigurationFileNames.credentials].absolute()}: {err}")
         
-    serial_resources = str(get_config('SERIAL_RECOVERY_RESOURCES') or '').split(',')
-    for resource in configuration.resources.values():
-        policy = resource.expired_session_recovery
-        if policy is None or policy.grace_seconds is None:
-            continue
-        if (get_config('LAB_RECOVERY_STATE_FILE') or
-                get_config('SERIAL_RECOVERY_STATE_DIR') and resource.identifier in serial_resources):
-            raise InvalidConfigurationValueError(f'{resource.identifier}: expired session recovery requires the standard ownership store')
-        laboratory = configuration.laboratories.get(policy.checker_laboratory)
-        if not laboratory or not laboratory.bypass_resource_health or resource.identifier not in laboratory.resources:
-            raise InvalidConfigurationValueError(f'{resource.identifier}: checker laboratory must include the resource and bypass ordinary health')
     return configuration
 
 def _parse_healthchecks_config(config: Optional[dict]) -> List[Healthcheck]:
@@ -461,6 +425,7 @@ def create_deployment_folder(directory: pathlib.Path, force: bool = False):
             "# In this file you store the standard configuration variables",
             "# ",
             "# DEFAULT_MAX_TIME: 300 # So you do not need to put max_time: 300 in each laboratory",
+            "# DEFAULT_REOPEN_AFTER: 600 # Default of reopen_after for each laboratory (seconds, or never)",
             "# DEFAULT_RESOURCE_LOGIN: lde # If you have the same login in all the laboratories",
             "# DEFAULT_RESOURCE_PASSWORD: lde # If you have the same password in all the laboratories",
             "# ",
@@ -514,6 +479,10 @@ def create_deployment_folder(directory: pathlib.Path, force: bool = False):
             "  display_name: Dummy Lab # optional",
             "  category: Dummy laboratories # optional",
             "  max_time: 300 # optional, maximum time users can use the lab, in seconds",
+            "  # optional: if its resources have no native-idle check, after a failure or a restart of the",
+            "  # reservation Redis they stay withdrawn this many seconds (or never) before their checks count;",
+            "  # cover the longest session and its cleanup (default: DEFAULT_REOPEN_AFTER, 600)",
+            "  # reopen_after: 600",
             "  image: https://example.com/wherever/is/your/logo.jpg # optional",
             "  resources: # alternatively you can put them inline: dummy-1, dummy-2",
             "  - dummy-1", 

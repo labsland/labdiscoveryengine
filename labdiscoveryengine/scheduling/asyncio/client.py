@@ -10,10 +10,6 @@ from labdiscoveryengine.scheduling.keys import ResourceKeys
 
 from labdiscoveryengine.utils import lde_config
 
-class LaboratoryStartRejected(Exception):
-    """The laboratory explicitly rejected the start. Cleanup is unconfirmed."""
-
-
 class AbstractResourceClient:
     """
     HTTP client wrapper for LabDiscoveryLib and WebLabLib (backwards compatibility) 
@@ -21,19 +17,15 @@ class AbstractResourceClient:
 
     __meta__ = abc.ABCMeta
 
-    def __init__(self, resource: Resource, recovery_epoch: Optional[str] = None):
+    def __init__(self, resource: Resource):
         self.resource = resource
         self.base_url = resource.url
         if self.base_url.endswith('/'):
             self.base_url = self.base_url[:-1]
         self.resource_keys = ResourceKeys(resource.identifier)
         self.auth = aiohttp.BasicAuth(resource.login, resource.password)
-        headers = {}
-        # Captured by the atomic assignment, never inferred from current readiness.
-        if recovery_epoch:
-            headers['X-Lab-Recovery-Epoch'] = recovery_epoch
         self.client_session: Optional[aiohttp.ClientSession] = aiohttp.ClientSession(
-            auth=self.auth, headers=headers, connector=aiohttp.TCPConnector(keepalive_timeout=2)
+            auth=self.auth, connector=aiohttp.TCPConnector(keepalive_timeout=2)
         )
 
     async def __aenter__(self):
@@ -79,12 +71,8 @@ class AbstractResourceClient:
             raise ValueError('Invalid laboratory start response')
         if result.get('error') or result.get('success', True) == False:
             # A laboratory may echo private context in its error. Never log it.
-            # Both libraries omit the session fields on rejection. Zero is a valid native ID.
-            if (response.status == 200 and not response.history
-                    and result.get('error', True) is True and result.get('success', False) is False
-                    and result.get('url') is None and result.get('session_id') is None):
-                raise LaboratoryStartRejected('Laboratory rejected session initialization')
-            raise ValueError('Ambiguous laboratory start response')
+            # Rejected or ambiguous, the resource stays withdrawn until proven free.
+            raise ValueError('Laboratory did not start the session')
         
         url = result.get('url')
         ldl_session_id = result.get('session_id')

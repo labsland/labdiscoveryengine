@@ -11,14 +11,14 @@ import aiohttp.client_exceptions
 
 from labdiscoveryengine.scheduling.data import ReservationRequest
 from flask import current_app, has_app_context
-from labdiscoveryengine.recovery.ownership import OwnershipLost, TRANSITION, QUARANTINE_OWNER
+from labdiscoveryengine.scheduling.ownership import OwnershipLost, TRANSITION, HOLD
 from labdiscoveryengine.utils import is_mongo_active
 
 logger = logging.getLogger(__name__)
 
 from labdiscoveryengine.data import Resource
 from labdiscoveryengine.scheduling.asyncio.client import (
-    AbstractResourceClient, LabDiscoveryLibResourceClient, LaboratoryStartRejected, WebLabLibResourceClient,
+    AbstractResourceClient, LabDiscoveryLibResourceClient, WebLabLibResourceClient,
 )
 from labdiscoveryengine.scheduling.keys import ReservationKeys, ResourceKeys
 from labdiscoveryengine.scheduling.asyncio.redis import aioredis_store
@@ -47,8 +47,7 @@ class ResourceReservationProcessor:
         self.resource_keys = ResourceKeys(resource.identifier)
         self.reservation_keys = ReservationKeys(reservation_id)
         self.client = None
-        self.recovery_managed = bool(has_app_context() and current_app.config.get("LAB_RECOVERY_STATE_FILE"))
-        self.recovery_epoch = None
+        self.generation = ''
         self.max_cleanup_finish_attempts = 60
         self.max_cleanup_finish_sleep = 30
         self.status_poll_max_attempts = 3
@@ -56,11 +55,7 @@ class ResourceReservationProcessor:
 
     async def ownership(self, action='check', **fields):
         """Compare and mutate in one Redis operation; a stale processor exits."""
-        if not self.recovery_managed:
-            return True
-        from labdiscoveryengine.scheduling.asyncio import redis as scheduler_redis
-        args = [scheduler_redis.maintenance_run_id, self.recovery_epoch or '',
-                self.reservation_id, action]
+        args = [self.generation, self.reservation_id, action]
         for key, value in fields.items():
             args.extend([key, value])
         result = await aioredis_store.eval(TRANSITION, 3, self.resource_keys.base(),
@@ -70,59 +65,29 @@ class ResourceReservationProcessor:
         return result == 1
 
     async def transition(self, status, **fields):
-        if self.recovery_managed:
-            await self.ownership(status=status, **fields)
-        elif not fields:
-            await aioredis_store.hset(self.reservation_keys.base(), 'status', status)
-            await aioredis_store.publish(self.reservation_keys.channel(), status)
-        else:
-            pipeline = aioredis_store.pipeline()
-            for key, value in dict(fields, status=status).items():
-                pipeline.hset(self.reservation_keys.base(), key, value)
-            pipeline.publish(self.reservation_keys.channel(), status)
-            await pipeline.execute()
+        await self.ownership('set', status=status, **fields)
 
     def get_client(self) -> AbstractResourceClient:
         """
         Returns a client that can be used to start/stop/check the reservation
         """
         cls = WebLabLibResourceClient if self.resource.api.startswith('weblablib') else LabDiscoveryLibResourceClient
-        return cls(self.resource, recovery_epoch=self.recovery_epoch)
-    
-    async def fail(self, reservation_request: Optional[ReservationRequest] = None, session_id: Optional[str] = None):
-        """
-        Mark the reservation as failed
-        """
-        # TODO: what to do? should we pass it to another resource, if available? How do we know which ones have already been tested?
-        # TODO: BUT WATCHOUT: we don't want to deassign if the problem was 
-        if self.recovery_managed:
-            await self.transition(ReservationKeys.states.broken)
-            return await self.deassign(reservation_request)
-        await self.deassign(reservation_request)
-        await aioredis_store.hset(self.reservation_keys.base(), ReservationKeys.parameters.status, ReservationKeys.states.broken)
-        await aioredis_store.publish(self.reservation_keys.channel(), ReservationKeys.states.broken)
+        return cls(self.resource)
 
-    async def fail_closed(self, reason: str, *, start_failure: Optional[str] = None, rejection_run_id=None):
+    async def fail_closed(self, reason: str, *, start_failure: Optional[str] = None):
         """
-        Mark this reservation as broken without releasing the physical resource.
+        Mark this reservation as broken and keep the resource withdrawn.
 
-        This is used after an uncertain cleanup. Releasing the resource here
-        could expose hardware that may still be restoring or running user code.
+        This is used whenever cleanup cannot be confirmed. The health worker
+        reopens the resource only after its laboratory proves it is free.
         """
         logger.error("[%s] Reservation %s failed closed: %s", self.resource.identifier, self.reservation_id, reason)
         fields = {'reconciliation_required': '1', 'status': 'broken'}
         if start_failure:
             fields['start_failure'] = start_failure
-        if rejection_run_id:
-            sec, _ = await aioredis_store.time()
-            fields.update(rejection_run_id=rejection_run_id, rejection_time=sec)
-        if self.recovery_managed:
-            await self.ownership('quarantine', **fields)
-        else:
-            arguments = [item for pair in fields.items() for item in pair]
-            await aioredis_store.eval(QUARANTINE_OWNER, 3, self.resource_keys.assigned(),
-                                      self.reservation_keys.base(), self.reservation_keys.channel(),
-                                      self.reservation_id, *arguments)
+        arguments = [item for pair in fields.items() for item in pair]
+        await aioredis_store.eval(HOLD, 3, self.resource_keys.base(), self.reservation_keys.base(),
+                                  self.reservation_keys.channel(), self.reservation_id, *arguments)
 
     async def did_user_cancel(self) -> bool:
         """
@@ -155,12 +120,10 @@ class ResourceReservationProcessor:
         if isinstance(duration, bool) or not math.isfinite(float(duration)) or float(duration) <= 0:
             raise ValueError('Invalid reservation duration')
         seconds, micros = await aioredis_store.time()
-        await aioredis_store.hsetnx(self.reservation_keys.base(), field,
-                                   seconds + micros / 1000000 + float(duration))
+        await self.ownership('once', **{field: seconds + micros / 1000000 + float(duration)})
 
     async def expire_session(self, field):
-        await self.ownership()
-        await aioredis_store.hsetnx(self.reservation_keys.base(), 'deadline_expired', field)
+        await self.ownership('once', deadline_expired=field)
         await aioredis_store.publish(self.reservation_keys.channel(), 'deadline-expired')
 
     async def process(self):
@@ -171,9 +134,14 @@ class ResourceReservationProcessor:
         # However! No try..finally for deassign just in case it's a valid reason for stopping (e.g., Cancel, etc.)
         #
         try:
-            if self.recovery_managed:
-                self.recovery_epoch = await aioredis_store.hget(self.reservation_keys.base(), 'recovery_epoch')
+            self.generation = await aioredis_store.hget(self.reservation_keys.base(), 'generation') or ''
+            try:
                 await self.ownership()
+            except OwnershipLost:
+                # Another owner, or a resource already withdrawn (always so after a
+                # Redis restart): only its laboratory's answers may reopen it.
+                logger.info("[%s] Reservation %s is not owned in this generation", self.resource.identifier, self.reservation_id)
+                return
             logger.info(f"[{self.resource.identifier}] Starting to process reservation: {self.reservation_id}")
             if is_mongo_active():
                 existing_reservation = await async_mongo.sessions.find_one({
@@ -278,12 +246,7 @@ class ResourceReservationProcessor:
         """
         # Claim before any external start. A stale/replayed pending state must
         # never restart a session whose outcome was already attempted.
-        if self.recovery_managed:
-            claimed = await self.ownership('claim', status=ReservationKeys.states.initializing)
-        else:
-            claimed = await aioredis_store.hsetnx(self.reservation_keys.base(), 'start_attempted', '1')
-            if claimed:
-                await self.transition(ReservationKeys.states.initializing)
+        claimed = await self.ownership('claim', status=ReservationKeys.states.initializing)
         if not claimed:
             return await self.fail_closed('Laboratory start was already attempted')
         await self.ownership()
@@ -296,19 +259,7 @@ class ResourceReservationProcessor:
             await self.set_deadline_once('session_deadline', reservation_request.max_time)
             await self.ownership()
             remaining = await self.deadline_remaining('initialization_deadline')
-            run_id = None
-            if self.resource.recover_rejected_starts and not reservation_request.server_initial_data:
-                # A Redis restart must invalidate permission to release this board.
-                run_id = (await aioredis_store.info('server'))['run_id']
-            expiry = getattr(self.resource, 'expired_session_recovery', None)
-            if (expiry is not None and expiry.grace_seconds is not None and not self.recovery_managed
-                    and not reservation_request.server_initial_data):
-                epoch = (await aioredis_store.info('server'))['run_id']
-                await aioredis_store.hset(self.reservation_keys.base(), 'hold_expiry_run_id', epoch)
             url, session_id = await asyncio.wait_for(self.client.start(reservation_request), timeout=remaining)
-        except LaboratoryStartRejected:
-            return await self.fail_closed('Laboratory rejected session initialization', start_failure='rejected',
-                                          rejection_run_id=run_id)
         except Exception as err:
             logger.error(f"[{self.resource.identifier}] Error: failed to start reservation {self.reservation_id}: {err}", exc_info=True)
             return await self.fail_closed("Laboratory start outcome is uncertain", start_failure="uncertain")
@@ -470,23 +421,6 @@ class ResourceReservationProcessor:
         At resource level, make sure that the laboratory does not have this
         reservation identifier assigned anymore
         """
-        if self.recovery_managed:
-            return await self.ownership('release')
         # A delayed old processor must never release a newer owner's resource.
-        await aioredis_store.eval(
-            "if redis.call('get', KEYS[1]) == ARGV[1] then "
-            "redis.call('expire', KEYS[2], 3600); redis.call('expire', KEYS[3], 3600); "
-            "redis.call('expire', KEYS[4], 604800); "
-            "if redis.call('hget', KEYS[2], 'status') == 'finished' and redis.call('hexists', KEYS[2], 'session_id') == 1 then redis.call('del', KEYS[5]) end "
-            "if redis.call('get', KEYS[6]) == 'expired-session-checker' and "
-            "redis.call('hget', KEYS[2], 'status') == 'finished' and "
-            "redis.call('hexists', KEYS[2], 'session_id') == 1 and "
-            "redis.call('hget', KEYS[2], 'laboratory') == redis.call('hget', KEYS[7], 'laboratory') then "
-            "redis.call('hset', KEYS[7], 'completed', ARGV[1]) end "
-            "return redis.call('del', KEYS[1]) end return 0",
-            7, self.resource_keys.assigned(), self.reservation_keys.base(),
-            self.reservation_keys.base() + ':resources',
-            'lde:external-request:' + self.reservation_id, self.resource_keys.base() + ':rejected-start-count',
-            self.resource_keys.base() + ':recovery-hold', self.resource_keys.base() + ':expired-session-checker',
-            self.reservation_id)
+        await self.ownership('release')
         logger.info(f"[{self.resource.identifier}] Reservation {self.reservation_id} deassigned")

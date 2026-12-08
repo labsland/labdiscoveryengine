@@ -80,7 +80,10 @@ class ResourceWorker:
         except Exception as err:
             logger.error(f"Error in worker of {self.resource_name}: {err}", exc_info=True)
         finally:
-            await pubsub.unsubscribe(channel_name)
+            try:
+                await pubsub.unsubscribe(channel_name)
+            except Exception:
+                pass  # The connection may have died with a Redis restart.
 
     def running(self):
         return self.task is not None and not self.task.done()

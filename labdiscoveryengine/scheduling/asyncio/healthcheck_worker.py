@@ -3,20 +3,26 @@ import ast
 import datetime
 import logging
 import math
-import uuid
-from pathlib import Path
+import time
 from typing import Optional
 import aiohttp
+from flask import current_app
 from redis.exceptions import WatchError
 
-from labdiscoveryengine.data import Resource, RobotcheckerHealthcheck, JsonSuccessHealthcheck
+from labdiscoveryengine.data import Resource, RobotcheckerHealthcheck, JsonSuccessHealthcheck, reopen_after_seconds
 from labdiscoveryengine.scheduling.data import ResourceHealth
+from labdiscoveryengine.scheduling.asyncio import redis as scheduler_redis
 from labdiscoveryengine.scheduling.asyncio.redis import aioredis_store
 from labdiscoveryengine.scheduling.keys import ResourceKeys
+from labdiscoveryengine.scheduling.ownership import REOPEN
 
 from labdiscoveryengine.utils import lde_config
 
 logger = logging.getLogger(__name__)
+
+# Laboratories reject a start received more than 30 s after its timestamp, so two
+# "free" answers this far apart prove that no earlier start can still act.
+FREE_SEPARATION = 60
 
 
 def format_robotchecker_message(message: Optional[str]) -> Optional[str]:
@@ -60,62 +66,127 @@ class ResourceHealthchecksWorker:
         self.resource: Resource = lde_config.resources[resource_name]
         self.minimum_time_between_checks = 30 # seconds
         self.resource_keys = ResourceKeys(resource_name)
+        self.hold = None
 
     async def run(self):
         while True:
             try:
-                await self.check_robotchecker_health()
+                if not await self.check_hold():
+                    await self.check_robotchecker_health()
                 await asyncio.sleep(self.minimum_time_between_checks)
             except asyncio.CancelledError:
                 break
             except Exception as err:
                 logger.error(f"Error checking health of resource {self.resource_name}: {err}", exc_info=True)
-                await self.mark_as_unknown(str(err), source="healthcheck-worker")
+                try:
+                    await self.mark_as_unknown(str(err), source="healthcheck-worker")
+                except Exception:
+                    pass  # Redis itself may be restarting; retry on the next round.
                 await asyncio.sleep(self.minimum_time_between_checks)
 
-    async def check_robotchecker_health(self):
-        from labdiscoveryengine.scheduling.asyncio import redis as scheduler_redis
-        from labdiscoveryengine.scheduling.maintenance import BEGIN_PROBE, END_PROBE, CHECK_PROBE
-        from labdiscoveryengine.scheduling.serial_recovery import save, read_probe_journals
-        if self.resource_name not in scheduler_redis.maintenance_resources:
-            return await self._check_robotchecker_health()
-        # Serial maintenance must yield to an already running hardware probe.
-        # No TTL: cancellation/crash uncertainty must not imply it is safe to
-        # reopen the transport. A stale probe requires operator reconciliation.
-        owner = uuid.uuid4().hex
-        epoch = scheduler_redis.maintenance_run_id
-        base = self.resource_keys.base()
-        folder = scheduler_redis.maintenance_state_dir
-        if any(s['resource'] == self.resource_name and s['phase'] == 'running'
-               for s in read_probe_journals(folder)):
-            return
-        acquired = await aioredis_store.eval(BEGIN_PROBE, 1, base, owner, epoch)
-        if not acquired:
-            return
-        journal = Path(folder) / (self.resource_name + '.probe')
-        state = dict(resource=self.resource_name, owner=owner, phase='running')
-        # fsync before sending any HTTP. Redis rollback cannot erase evidence
-        # that a backend may still be handling this request.
-        save(journal, state)
-        if not await aioredis_store.eval(CHECK_PROBE, 1, base, owner, epoch):
-            return  # Intent survives; never send HTTP under a new/lost epoch.
-        self._probe_transport_uncertain = False
-        try:
-            result = await self._check_robotchecker_health()
-        except BaseException:
-            # A canceled request may still be executing at the backend.
-            raise
-        else:
-            if not self._probe_transport_uncertain:
-                save(journal, dict(state, phase='closed'))
-                await aioredis_store.eval(END_PROBE, 1, base, owner)
-            return result
+    async def check_hold(self) -> bool:
+        """The single reopening rule. Returns True while the resource is withdrawn.
 
-    async def _check_robotchecker_health(self):
-        policy = getattr(self.resource, 'expired_session_recovery', None)
-        if policy is not None and policy.grace_seconds is not None:
-            from labdiscoveryengine.scheduling.asyncio.expired_session import check_expired_session
-            await check_expired_session(self)
+        A resource is withdrawn after any unconfirmed cleanup and at the start
+        of every Redis generation. It reopens, keeping any maintenance, once its
+        laboratory reports it free twice with nothing changing in between. A
+        laboratory that cannot report "free" first waits its reopen_after.
+        """
+        keys = self.resource_keys
+        run_id = (await aioredis_store.info('server'))['run_id']
+        verified, owner, maintenance = await aioredis_store.mget(keys.verified(), keys.assigned(), keys.maintenance())
+        if verified == run_id:
+            self.hold = None
+            return False
+        if run_id != scheduler_redis.current_generation:
+            return True  # The scheduler is still retiring the previous generation's work.
+        if self.hold is None or (self.hold['run_id'], self.hold['owner']) != (run_id, owner):
+            failures = int(await aioredis_store.get(keys.failures()) or 0)
+            self.hold = dict(run_id=run_id, owner=owner, since=time.monotonic(), free_since=None, warned=None,
+                             failures=failures)
+        if maintenance:
+            # Nothing is asked to the laboratory during maintenance.
+            self.hold['free_since'] = None
+            await self._warn('it is under maintenance')
+            return True
+        wait = self._wait(self.hold['failures'])
+        if wait == math.inf:
+            await self._warn('its laboratory cannot report it free and its reopen_after is never')
+            return True
+        if time.monotonic() < self.hold['since'] + wait:
+            # Nothing is asked before the wait ends, so no earlier answer can count.
+            reason = 'it failed again after reopening' if self._proofs() else 'its laboratory cannot report it free'
+            await self._warn(f"{reason}; waiting {wait:g} s")
+            return True
+        started = time.monotonic()
+        free, message = await self._confirm_free()
+        now = time.monotonic()
+        if not free:
+            self.hold['free_since'] = None
+            await self._warn(message)
+            return True
+        if self.hold['free_since'] is None:
+            # A proof counts from when its answer arrived; the next one must be asked later.
+            self.hold['free_since'] = now
+            return True
+        if started - self.hold['free_since'] < FREE_SEPARATION:
+            return True
+        result = await aioredis_store.eval(REOPEN, 1, keys.base(), run_id, owner or '')
+        self.hold = None
+        if result == 1:
+            if self._proofs():
+                how = 'its laboratory confirmed it is free'
+            elif self._checks():
+                how = f'its checks passed twice after waiting {wait:g} s (its laboratory cannot confirm it free)'
+            else:
+                how = f'by time, {wait:g} + {FREE_SEPARATION} s after its withdrawal (it has no checks)'
+            logger.warning('[%s] Reopened %s (previous owner: %s)', self.resource_name, how, owner or 'none')
+            await self.mark_as_fixed(source='laboratory-free')
+            return False
+        return True
+
+    async def _warn(self, message):
+        message = 'Withdrawn until its laboratory confirms it is free: ' + message
+        if self.hold['warned'] != message:
+            logger.error('[%s] %s', self.resource_name, message)
+            self.hold['warned'] = message
+        await self.mark_as_broken(message, source='laboratory-free')
+
+    def _checks(self):
+        """Ordinary checks: everything but the native-idle proof."""
+        return [check for check in self.resource.healthchecks
+                if isinstance(check, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))
+                and not getattr(check, 'recovery_only', False)]
+
+    def _proofs(self):
+        return [check for check in self.resource.healthchecks
+                if isinstance(check, JsonSuccessHealthcheck) and check.recovery_only]
+
+    async def _confirm_free(self):
+        proofs = self._proofs()
+        for check in proofs:
+            result = await self._run_json_success_healthcheck(check, require_idle=True)
+            if result.status != ResourceHealth.states.healthy:
+                return False, f'{check.identifier} has not reported it free'
+        if proofs:
+            return True, None
+        # A laboratory that cannot report "free": its ordinary checks (for
+        # example a robot checker) must pass, after its reopen_after.
+        status, message, source = await self._collect_health(require_all=True)
+        if status == ResourceHealth.states.healthy or source == 'no-robotchecker':
+            return True, None
+        return False, message or 'its health checks do not pass'
+
+    def _wait(self, failures):
+        """Seconds after withdrawal before any "free" answer counts (math.inf: never)."""
+        wait = min(300 * 2 ** (failures - 1), 3600) if failures else 0
+        if self._proofs():
+            return wait
+        # Nothing proves that a session ended, so each laboratory chooses how long to wait.
+        waits = [lab.reopen_after for lab in lde_config.laboratories.values() if self.resource_name in lab.resources]
+        return max([wait] + (waits or [reopen_after_seconds(current_app.config.get('DEFAULT_REOPEN_AFTER'))]))
+
+    async def check_robotchecker_health(self):
         # Some readiness endpoints deliberately fail during an owned session's
         # cleanup. Opt-in deployments must not cache that transient failure as
         # idle hardware health. WATCH detects even an acquire/release cycle that
@@ -123,18 +194,15 @@ class ResourceHealthchecksWorker:
         idle_only = any(isinstance(check, JsonSuccessHealthcheck) and check.idle_only and not check.recovery_only
                         for check in self.resource.healthchecks)
         # Maintenance also excludes probing endpoints that can touch hardware.
-        if await aioredis_store.exists(self.resource_keys.maintenance(), self.resource_keys.base() + ':recovery-hold'):
-            return
-        if getattr(self.resource, 'recover_rejected_starts', False) and await self._check_rejected_owner():
+        if await aioredis_store.exists(self.resource_keys.maintenance()):
             return
         if idle_only:
             async with aioredis_store.pipeline() as pipeline:
                 try:
                     await pipeline.watch(self.resource_keys.assigned(), self.resource_keys.maintenance(),
-                                         self.resource_keys.base() + ':recovery-hold')
+                                         self.resource_keys.verified())
                     if (await pipeline.get(self.resource_keys.assigned()) or
-                            await pipeline.get(self.resource_keys.maintenance()) or
-                            await pipeline.get(self.resource_keys.base() + ':recovery-hold')):
+                            await pipeline.get(self.resource_keys.maintenance())):
                         return  # Keep the old timestamp; do not pretend it was checked.
                     status, message, source = await self._collect_health()
                     pipeline.multi()
@@ -151,74 +219,8 @@ class ResourceHealthchecksWorker:
         else:
             await self.mark_as_unknown(message, source=source)
 
-    async def _check_rejected_owner(self):
-        """Keep the original owner throughout the probe; release only that terminal attempt."""
-        base = self.resource_keys.base()
-        owner_key = self.resource_keys.assigned()
-        count_key = base + ':rejected-start-count'
-        async with aioredis_store.pipeline() as pipe:
-            try:
-                await pipe.watch(owner_key, count_key, self.resource_keys.maintenance(),
-                                 base + ':recovery-hold', base + ':recovery-epoch', 'lde:running')
-                owner = await pipe.get(owner_key)
-                if not owner:
-                    return False
-                reservation = 'lde:reservations:' + owner
-                await pipe.watch(reservation)
-                fields = await pipe.hgetall(reservation)
-                if fields.get('start_failure') != 'rejected' or not fields.get('rejection_run_id'):
-                    return False
-                if (fields.get('status') != 'broken' or fields.get('reconciliation_required') != '1'
-                        or fields.get('start_attempted') != '1' or fields.get('session_id') or fields.get('url')
-                        or fields.get('recovery_interrupted') or fields.get('deadline_expired')
-                        or await pipe.exists(self.resource_keys.maintenance(), base + ':recovery-hold')):
-                    return False
-                epoch = await pipe.get(base + ':recovery-epoch')
-                if epoch != fields.get('recovery_epoch') or (epoch and await pipe.get('lde:running') != 'true'):
-                    return False
-                if (await pipe.info('server'))['run_id'] != fields['rejection_run_id']:
-                    return False
-                count = int(await pipe.get(count_key) or 0)
-                cooldown = (300, 900, 1800, 21600)[min(count, 3)]
-                deadline = float(fields.get('session_deadline', 'nan'))
-                if not math.isfinite(deadline) or not fields.get('rejection_time'):
-                    return True
-                now, _ = await pipe.time()
-                if now < max(deadline + 120, int(fields['rejection_time']) + cooldown):
-                    return True
-                status, message, source = await self._collect_health(require_all=True)
-                first_ok = int(fields.get('rejection_probe_ok_at', 0))
-                # Never combine an old success with a probe after a long interruption.
-                release = status == ResourceHealth.states.healthy and 30 <= now - first_ok <= 120 and first_ok > 0
-                pipe.multi()
-                pipe.hset(self.resource_keys.health(), mapping=self._health_mapping(status, message, source))
-                if status != ResourceHealth.states.healthy:
-                    pipe.hdel(reservation, 'rejection_probe_ok_at')
-                elif not first_ok or now - first_ok > 120 or now < first_ok:
-                    pipe.hset(reservation, 'rejection_probe_ok_at', now)
-                if release:
-                    pipe.delete(owner_key)
-                    pipe.incr(count_key)
-                    pipe.hdel(reservation, 'reconciliation_required')
-                    pipe.expire(reservation, 3600)
-                    pipe.expire(reservation + ':resources', 3600)
-                    pipe.expire('lde:external-request:' + owner, 604800)
-                    pipe.publish(self.resource_keys.channel(), 'rejected-start-recovered')
-                await pipe.execute()
-                if release:
-                    logger.info('[%s] Reopened after rejected reservation %s and a successful probe',
-                                self.resource_name, owner)
-            except WatchError:
-                pass  # The observed ownership/maintenance state changed during the probe.
-        return True
-
     async def _collect_health(self, require_all=False):
-        robotchecker_healthchecks = [
-            healthcheck
-            for healthcheck in self.resource.healthchecks
-            if isinstance(healthcheck, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))
-            and not getattr(healthcheck, 'recovery_only', False)
-        ]
+        robotchecker_healthchecks = self._checks()
 
         if not robotchecker_healthchecks:
             return ResourceHealth.states.unknown, None, 'no-robotchecker'
@@ -261,7 +263,7 @@ class ResourceHealthchecksWorker:
                         if healthy and require_idle:
                             healthy = payload.get('idle') is True
         except Exception:
-            self._probe_transport_uncertain = True
+            pass
         return ResourceHealth(resource=self.resource_name,
             status=ResourceHealth.states.healthy if healthy else ResourceHealth.states.broken,
             message=None if healthy else f'{healthcheck.identifier}: success was not confirmed',
@@ -281,7 +283,6 @@ class ResourceHealthchecksWorker:
                         )
                     payload = await response.json()
         except Exception as err:
-            self._probe_transport_uncertain = True
             return ResourceHealth(
                 resource=self.resource_name,
                 status=ResourceHealth.states.unknown,

@@ -1,4 +1,5 @@
 import abc
+import math
 from typing import Iterable, List, NamedTuple, Optional, Dict, Set, Union
 
 from flask import current_app
@@ -62,7 +63,11 @@ class RobotcheckerHealthcheck(HttpHealthcheck):
     pass
 
 class JsonSuccessHealthcheck(HttpHealthcheck):
-    """Opt-in passive endpoint requiring HTTP 200 and JSON success=true."""
+    """Opt-in passive endpoint requiring HTTP 200 and JSON success=true.
+
+    With recovery_only, it is the laboratory's proof that the resource is free
+    (success=true and idle=true), consulted only while the resource is withdrawn.
+    """
     def __init__(self, identifier: str, url: str, timeout: float = 10, idle_only: bool = False,
                  recovery_only: bool = False):
         super().__init__(identifier, url, timeout)
@@ -88,13 +93,6 @@ class ImageCamera(Camera):
         self.identifier = identifier
         self.url = url
 
-class ExpiredSessionRecovery(NamedTuple):
-    grace_seconds: Optional[int]
-    checker_laboratory: Optional[str] = None
-    readiness: Optional[JsonSuccessHealthcheck] = None
-    checker: Optional[RobotcheckerHealthcheck] = None
-
-
 class Resource(NamedTuple):
     """
     A laboratory si composed of one or multiple resources. A resource represents only
@@ -111,8 +109,24 @@ class Resource(NamedTuple):
 
     # Also acceptable: weblablib-v1.0
     api: str = "labdiscoverylib-v1.0"
-    recover_rejected_starts: bool = False
-    expired_session_recovery: Optional[ExpiredSessionRecovery] = None
+
+
+REOPEN_AFTER = 600.0
+
+
+def reopen_after_seconds(value) -> float:
+    """A reopen_after value in seconds: a number >= 0, 'never' (math.inf), or None for 600."""
+    if value is None:
+        return REOPEN_AFTER
+    if isinstance(value, str) and value.strip().lower() == 'never':
+        return math.inf
+    try:
+        seconds = None if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        seconds = None
+    if seconds is None or not seconds >= 0:
+        raise ValueError(f"reopen_after must be seconds (0 or more) or 'never', not {value!r}")
+    return seconds
 
 
 class Laboratory(NamedTuple):
@@ -131,3 +145,5 @@ class Laboratory(NamedTuple):
     image: str
     features: Set[str]
     bypass_resource_health: bool = False
+    # Without a native-idle check: seconds its resources stay withdrawn before their checks count.
+    reopen_after: float = REOPEN_AFTER

@@ -12,7 +12,8 @@ from labdiscoveryengine.scheduling.sync.discovery import discover_resources
 from labdiscoveryengine.scheduling.sync.web_api import redis_store, sync_lua_scripts
 from labdiscoveryengine.scheduling.keys import ReservationKeys
 from labdiscoveryengine.scheduling.trusted_data import validate_server_data, TrustedDataError
-from labdiscoveryengine.scheduling.sync.web_api import add_reservation, cancel_reservation, get_reservation_status
+from labdiscoveryengine.scheduling.sync.web_api import (GenerationChanged, add_reservation, cancel_reservation,
+                                                         get_reservation_status)
 
 external_v1_blueprint = Blueprint('external', __name__)
 
@@ -165,11 +166,14 @@ def reservations():
             return jsonify(success=False, code='invalid-server-data', message=str(error)), 400
 
         identifier = secrets.token_urlsafe()
+        generation = ''
         request_id = request_data.get('requestId')
         if request_id is not None:
             if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', request_id):
                 return jsonify(success=False, message='Invalid requestId'), 400
-            identifier = hashlib.sha256((g.external_username + ':' + request_id).encode()).hexdigest()
+            # Bound to the Redis generation: a retry after a restart never reuses an old reservation ID.
+            generation = redis_store.info('server')['run_id']
+            identifier = hashlib.sha256(':'.join((g.external_username, request_id, generation)).encode()).hexdigest()
             fingerprint = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
             # Claim before invoking admission. An interrupted claim must NEVER
             # repeat admission: status may exist even if the HTTP response was lost.
@@ -201,7 +205,12 @@ def reservations():
             server_initial_data=server_initial_data or None,
         )
 
-        reservation_status: ReservationStatus = add_reservation(reservation_request=reservation_request)
+        try:
+            reservation_status: ReservationStatus = add_reservation(reservation_request=reservation_request,
+                                                                    generation=generation)
+        except GenerationChanged:
+            # Nothing was stored; a retry is admitted in the new generation.
+            return jsonify(success=False, message='The reservation store restarted; retry the request'), 503
 
         response_data = reservation_status.todict()
         response_data.setdefault('message', 'Reservation added')

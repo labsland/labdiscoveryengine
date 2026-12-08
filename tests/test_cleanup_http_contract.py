@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 from labdiscoveryengine.scheduling.asyncio.client import LabDiscoveryLibResourceClient, WebLabLibResourceClient
-from tests.test_async_processor_cleanup import FakeAsyncRedis, build_processor, processor_module
+from tests.test_async_processor_cleanup import FakeAsyncRedis, build_processor, own, processor_module
 
 
 class CleanupHttpContractTest(unittest.IsolatedAsyncioTestCase):
@@ -18,7 +18,7 @@ class CleanupHttpContractTest(unittest.IsolatedAsyncioTestCase):
         processor=build_processor(); client=object.__new__(LabDiscoveryLibResourceClient)
         client.resource=processor.resource; client.client_session=Session(); processor.client=client
         store=FakeAsyncRedis(); owner=processor.resource_keys.assigned(); key=processor.reservation_keys.base()
-        store.values[owner]=processor.reservation_id; store.values[key]={'status':'ready'}
+        own(store,processor,status='ready')
         async def during_wait(seconds):
             self.assertIn(owner,store.values)
             self.assertEqual(store.values[key]['status'],'finishing')
@@ -51,8 +51,7 @@ class CleanupHttpContractTest(unittest.IsolatedAsyncioTestCase):
                     processor=build_processor(); client=object.__new__(client_type)
                     client.resource=processor.resource; client.client_session=Session(); processor.client=client
                     store=FakeAsyncRedis(); key=processor.reservation_keys.base(); owner=processor.resource_keys.assigned()
-                    store.values[owner]=processor.reservation_id
-                    store.values[key]={'status':'cancelling','start_attempted':'1'}
+                    own(store,processor,status='cancelling',start_attempted='1')
                     with patch.object(processor_module,'aioredis_store',store),patch.object(processor_module,'is_mongo_active',return_value=False):
                         await processor.finish(None,'session')
                     self.assertEqual(store.values[key]['status'],'finished' if completed else 'broken')

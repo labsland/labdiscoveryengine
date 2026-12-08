@@ -25,22 +25,28 @@ Every-second fsync can lose recent writes during a crash. Even synchronous
 persistence cannot atomically commit both Redis and a physical lab's HTTP side
 effects. Stored state must not be mistaken for proof of hardware state.
 
-Recovery contract
------------------
+Recovery after a restart
+------------------------
 
-After Redis restart, state loss, a missing data directory or old-backup restore:
+Every start of the Redis server is a new generation (its ``run_id``). LDE never
+serves or starts anything from a previous generation, and needs no operator
+step after a restart, a truncated AOF, an empty database or an old copy:
 
-#. Stop or fence admission and all workers sharing that store.
-#. Inspect assignments, session identities and unfinished start/cleanup attempts.
-   Verify actual lab sessions and hardware-access agents as appropriate.
-#. Keep uncertain resources unavailable. Do not clear ownership to unblock queues,
-   extend expired grants, or repeat a potentially successful start request.
-#. Resume admission only after ownership is reconciled. Missing Redis records do
-   not prove an idle board.
+#. Reservations created in another generation report ``broken`` ("Laboratory
+   restarted; please reserve again") and their queue entries are discarded. A
+   retried ``requestId`` creates a new reservation identifier, so late replies
+   for the old one cannot act on the new one. A request admitted just before a
+   restart is not stored after it: the client gets HTTP 503 and retries.
+#. The scheduler stops the previous generation's workers and reapplies
+   persistent maintenance before admitting anything.
+#. Every resource stays withdrawn, keeping any recovered owner, until its
+   laboratory proves it free in the current generation (see
+   ``docs/idle-readiness-health.md``). Resources become available one by one,
+   as soon as each is proven free.
 
-Persistence does not perform these steps or fix lifecycle bugs. Qualify scheduler
-versions and adapters separately for lost responses, cancellation and cleanup.
-``lde:running`` is a worker synchronization hint, not recovery authorization.
+Persistence (``appendfsync always``) reduces how often this happens; it is not
+required for safety. Stored state is never taken as proof of hardware state:
+only the laboratory's answer is.
 
 Planned migration
 -----------------
@@ -51,14 +57,6 @@ rollback artifacts. Switch web and workers together. Never run two schedulers
 with independent ownership copies for the same boards. Once new reservations
 begin, rollback requires another drain/reconciliation; never restore an old
 snapshot over live ownership. Do not use ``FLUSHDB``/``FLUSHALL`` for recovery.
-
-The LabsLand ILB installer integration supplies dedicated AOF/noeviction Redis,
-a storage health check and a Redis-run-ID approval gate. Redis refuses to start
-while LDE processes remain running; every new Redis process requires operator
-reconciliation before LDE starts. This intentionally trades automatic restart
-availability for controlled recovery. These deployment safeguards are NOT
-automatically installed by ``pip install labdiscoveryengine``; other operators
-need equivalent procedures.
 
 References
 ----------

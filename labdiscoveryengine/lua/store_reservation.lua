@@ -9,7 +9,10 @@
 -- * priority: int
 -- * current_user: str
 -- * queue_idle_timeout: number (only when KEYS[1] is the deadline index)
+-- * generation: str, the Redis run ID the request was admitted in ('' for the current one)
 -- * resources: List[str]
+--
+-- Returns 1, or 0 without writing anything if Redis restarted since admission.
 -----------------------------
 
 redis.replicate_commands()
@@ -29,6 +32,12 @@ if idle_index then
     end
     resource_start = 7
 end
+local run = string.match(redis.call('INFO', 'server'), 'run_id:(%x+)')
+local generation = ARGV[resource_start]
+if generation ~= '' and generation ~= run then
+    return 0
+end
+resource_start = resource_start + 1
 local resources = {}
 
 local reservation_key = "lde:reservations:" .. reservation_id
@@ -47,6 +56,8 @@ redis.call("hset", reservation_key, "status", "pending")
 redis.call("hset", reservation_key, "laboratory", laboratory)
 redis.call("hset", reservation_key, "metadata", reservation_metadata)
 redis.call("hset", reservation_key, "queue_priority", priority)
+-- Bind the request to this Redis generation: a later generation never starts it.
+redis.call("hset", reservation_key, "generation", run)
 if idle_timeout > 0 then
     local now = redis.call('TIME')
     local deadline = tonumber(now[1]) + tonumber(now[2]) / 1000000 + idle_timeout
@@ -81,3 +92,4 @@ for i, resource in ipairs(resources) do
     redis.call("expire", queue_base_key .. "priorities", 3600)
     redis.call("publish", resource_base .. ":channel", reservation_id)
 end
+return 1

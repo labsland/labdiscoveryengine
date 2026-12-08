@@ -140,6 +140,7 @@ class ResourceReservationProcessorTestCase(unittest.IsolatedAsyncioTestCase):
         )
         processor = ResourceReservationProcessor(resource, "reservation-1")
         processor.status_poll_retry_delay = 0
+        processor.ownership = mock.AsyncMock(return_value=True)  # owned in the current generation
         return processor
 
     async def test_get_should_finish_retries_transient_disconnect(self):
