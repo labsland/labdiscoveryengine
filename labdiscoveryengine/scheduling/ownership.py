@@ -55,11 +55,13 @@ return 1
 """
 
 # Reopen after the laboratory proved the resource free, only if nothing changed
-# since the first proof: same generation, same owner (or none), no maintenance.
-# KEYS: resource base; ARGV: generation, owner observed by the proofs ('' if none)
+# since the first proof: same generation, same owner (or none), no maintenance
+# started or ended.
+# KEYS: resource base; ARGV: generation, owner observed by the proofs ('' if none), maintenance cycle
 REOPEN = RUN_ID + """
 local base = KEYS[1]
 if run ~= ARGV[1] or redis.call('GET', base .. ':verified') == run then return 0 end
+if (redis.call('GET', base .. ':maintenance-cycle') or '') ~= (ARGV[3] or '') then return 0 end
 local owner = redis.call('GET', base .. ':assigned') or ''
 if owner ~= ARGV[2] then return 0 end
 if redis.call('EXISTS', base .. ':maintenance') == 1 then return -1 end

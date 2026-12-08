@@ -59,6 +59,10 @@ class ResourceKeys:
     def maintenance(self) -> str:
         return f"{self.base()}:maintenance"
 
+    def maintenance_cycle(self) -> str:
+        """Counts ended maintenances: a proof never spans one."""
+        return f"{self.base()}:maintenance-cycle"
+
     def verified(self) -> str:
         """Redis run ID of the generation in which the laboratory last proved the resource free."""
         return f"{self.base()}:verified"

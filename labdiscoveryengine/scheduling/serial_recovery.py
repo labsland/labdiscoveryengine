@@ -4,24 +4,10 @@ The legacy module path is retained for scheduler compatibility. Device recovery,
 backend occupancy schemas and HTTP operations belong to external adapters.
 """
 import json
-import os
+import logging
 from pathlib import Path
-from .maintenance import _validate
-
-
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'))
-
-
-def save(path, value):
-    tmp = path.with_suffix('.tmp')
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        stream.write(canonical(value)); stream.flush(); os.fsync(stream.fileno())
-    os.replace(str(tmp), str(path))
-    fd = os.open(str(path.parent), os.O_RDONLY)
-    try: os.fsync(fd)
-    finally: os.close(fd)
+import re
+from .maintenance import _validate, canonical, save  # noqa: F401 (adapter API)
 
 
 def read_pending_journals(folder):
@@ -30,10 +16,19 @@ def read_pending_journals(folder):
         raise ValueError('Invalid recovery journal directory')
     pending = []
     for path in directory.glob('*.json'):
-        if path.is_symlink(): raise ValueError('Recovery journal symlink refused')
-        state = json.loads(path.read_text())
-        _validate(state['resource'], state['owner'])
-        if path.name != state['resource'] + '.json': raise ValueError('Recovery journal identity mismatch')
+        try:
+            if path.is_symlink(): raise ValueError('Recovery journal symlink refused')
+            state = json.loads(path.read_text())
+            _validate(state['resource'], state['owner'])
+            if path.name != state['resource'] + '.json': raise ValueError('Recovery journal identity mismatch')
+            if not isinstance(state['phase'], str): raise ValueError('Recovery journal phase required')
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # Keep only this resource withdrawn, and keep loading the others.
+            if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', path.stem):
+                logging.getLogger(__name__).error('Damaged recovery journal %s (%s): %s stays in maintenance',
+                                                  path, error, path.stem)
+                pending.append(dict(resource=path.stem, owner='damaged-journal', damaged=True))
+            continue
         if state['phase'] not in ('closed', 'skipped'):
             pending.append(state)
     return pending

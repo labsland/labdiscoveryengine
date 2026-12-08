@@ -1,23 +1,47 @@
-Maintenance recovery journals
-=============================
+Maintenance
+===========
 
-LDE exposes maintenance ownership and persistent journals for external recovery
-adapters. Acquisition yields to assignments and queues.
-Allocation checks the non-expiring ``:maintenance`` key before popping a queue;
-maintained resources remain unavailable to normal discovery.
+Maintenance withdraws idle resources without a synthetic reservation. Allocation
+checks the non-expiring ``:maintenance`` key before popping a queue, maintained
+resources are unavailable to discovery, and a resource under maintenance never
+reopens, even if its laboratory reports it free (LDE warns instead).
 
-The scheduler accepts ``SERIAL_RECOVERY_STATE_DIR`` and a comma-separated
-``SERIAL_RECOVERY_RESOURCES`` list. At the start of every Redis generation, before
-admitting anything, it reapplies the maintenance of unfinished journals.
+.. code-block:: shell
 
-``labdiscoveryengine.scheduling.serial_recovery`` retains journal read/write helpers
-for compatibility. It no longer provides a recovery CLI: invoking it with
-``python -m`` exits unsuccessfully with migration guidance. Deployment owners must
-replace old service invocations with their chosen external adapter. Importing the
-journal helpers does not execute a recovery operation or load a private adapter.
+   lde maintenance on fpga-1 fpga-2     # prints the token
+   lde maintenance list
+   lde maintenance off fpga-1 <token>   # it reopens once its laboratory proves it free
 
-External adapters own device protocols, backend occupancy checks, process launch,
-qualification and reconciliation. A lost response or unknown operation outcome
-must preserve the journal and maintenance fence. Do not expire ownership or
-mutate reservations merely to unblock a resource. Update scheduler code only when
-all allocation writers honor this contract.
+Acquisition yields to assignments and queued work. The resource and token are
+saved in ``MAINTENANCE_STATE_DIR`` (by default ``maintenance/`` inside the
+deployment directory) before maintenance is confirmed, and deleted after it
+ends. At every Redis generation the scheduler reapplies these records before
+admitting anything, so maintenance survives an empty database, a truncated AOF
+or an old copy. Redis also notes which maintenance comes from a record, so a
+maintenance restored from an old copy after its record was deleted ends (the
+resource then reopens by the usual rule), and a newer record replaces it. A lock
+on the folder keeps commands and reapplication apart. If a command fails midway,
+``list`` shows any record it left, and repeating ``off`` with the same token is
+safe.
+
+Ending maintenance withdraws the resource, even if it was serving before: it
+reopens, releasing any owner restored from an old copy, only by the usual rule
+(:doc:`redis_durability`), and no proof gathered before the maintenance counts.
+A damaged record keeps only its own resource in maintenance; ``list`` shows the
+token that ends it.
+
+External recovery adapters may use ``labdiscoveryengine.scheduling.maintenance``
+directly (``acquire``, ``owned``, ``release_verified``; pass the folder for the
+same durability) and keep their own journals in the same folder
+(``SERIAL_RECOVERY_STATE_DIR`` is accepted as its former name): unfinished
+journals (``<resource>.json`` with a phase other than ``closed`` or ``skipped``)
+are reapplied the same way, and a journal without a valid resource, owner or
+phase keeps only its own resource in maintenance (token ``damaged-journal``);
+once the journal is repaired, the next generation gives the resource back to the
+adapter, or to the usual checks if the journal is closed. The reapplication
+never ends or replaces an adapter's maintenance. Repeating ``acquire`` with the same token
+may find an earlier owner (for example restored from an old copy): it then
+raises ``ResourceNotIdle``, the maintenance stays held, and the adapter must not
+intervene. A lost response or unknown operation outcome must preserve the
+journal. Adapters own device protocols, backend occupancy checks
+and reconciliation; LDE ownership alone does not prove a backend idle.

@@ -39,6 +39,54 @@ def lde():
     LabDiscoveryEngine is a Remote Laboratory Management System (RLMS). Use this command to manage a deployment.
     """
 
+@lde.group('maintenance')
+def maintenance_commands():
+    """
+    Withdraw resources for maintenance. It survives any loss of the reservation Redis.
+    """
+
+
+def _maintenance_args():
+    import redis
+    from flask import current_app
+    from labdiscoveryengine.scheduling import maintenance
+    store = redis.Redis.from_url(current_app.config['REDIS_URL'], decode_responses=True)
+    return maintenance, store, maintenance.state_folder(current_app.config)
+
+
+@maintenance_commands.command('on')
+@click.argument('resources', nargs=-1, required=True)
+@with_app
+def maintenance_on(resources):
+    """Withdraw idle resources and print the token that ends the maintenance."""
+    import uuid
+    maintenance, store, folder = _maintenance_args()
+    token = uuid.uuid4().hex
+    if not maintenance.acquire_group(store, list(resources), token, folder):
+        raise click.ClickException('A resource is in use, queued or already in maintenance')
+    click.echo(token)
+
+
+@maintenance_commands.command('off')
+@click.argument('resource')
+@click.argument('token')
+@with_app
+def maintenance_off(resource, token):
+    """End one resource's maintenance; it reopens when its laboratory proves it free."""
+    maintenance, store, folder = _maintenance_args()
+    if not maintenance.release_verified(store, resource, token, folder):
+        raise click.ClickException('Not in maintenance with this token')
+
+
+@maintenance_commands.command('list')
+@with_app
+def maintenance_list():
+    """Show durable maintenance records."""
+    maintenance, _, folder = _maintenance_args()
+    for resource, token in sorted(maintenance.read_records(folder).items()):
+        click.echo(f'{resource} {token}')
+
+
 @lde.group('deployments')
 def deployments():
     """

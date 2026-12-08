@@ -217,6 +217,16 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get(keys.assigned()), 'old')
         self.assertIsNone(await self.store.get(keys.verified()))
 
+    async def test_a_proof_from_before_a_maintenance_never_counts(self):
+        keys = self.worker.resource_keys
+        await self.withdrawn('old', status='broken')
+        self.assertTrue(await self.check_at(1000))
+        await self.store.incr(keys.maintenance_cycle())  # maintenance began and ended in between
+        self.assertTrue(await self.check_at(1060))
+        self.assertEqual(await self.store.get(keys.assigned()), 'old')
+        self.assertFalse(await self.check_at(1120))
+        self.assertIsNone(await self.store.get(keys.assigned()))
+
     async def test_busy_or_silent_laboratory_restarts_the_count(self):
         keys = self.worker.resource_keys
         await self.withdrawn('old', status='broken', reconciliation_required='1')

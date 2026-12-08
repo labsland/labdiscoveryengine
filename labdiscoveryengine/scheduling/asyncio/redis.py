@@ -1,3 +1,5 @@
+import logging
+import os
 from typing import List
 
 from flask import current_app
@@ -5,6 +7,8 @@ from redis.asyncio.client import Redis
 
 from labdiscoveryengine.scheduling.redis_scripts import ScriptNames, SCRIPT_FILES
 from labdiscoveryengine.utils import create_proxied_instance
+
+logger = logging.getLogger(__name__)
 
 aioredis_store: Redis = create_proxied_instance(Redis)
 # Run ID of the Redis generation whose previous work the scheduler has retired.
@@ -18,19 +22,31 @@ async def initialize_redis():
 
 
 async def reapply_maintenance():
-    """Restore pending maintenance journals before any resource can reopen."""
-    folder = current_app.config.get('SERIAL_RECOVERY_STATE_DIR')
-    if not folder:
-        return
+    """Restore durable maintenance before any resource can reopen in this generation,
+    and end recorded maintenance whose record is gone (a restored copy of Redis)."""
+    from labdiscoveryengine.scheduling import maintenance
     from labdiscoveryengine.scheduling.serial_recovery import read_pending_journals
-    for state in read_pending_journals(folder):
-        key = 'lde:resources:' + state['resource'] + ':maintenance'
-        # Never replace another maintenance owner or modify reservations.
-        restored = await aioredis_store.eval("local old=redis.call('get',KEYS[1]); "
-            "if old and old ~= ARGV[1] then return 0 end "
-            "redis.call('set',KEYS[1],ARGV[1]); return 1", 1, key, state['owner'])
-        if restored != 1:
-            raise RuntimeError('Conflicting maintenance journal; reconciliation required')
+    folder = maintenance.state_folder(current_app.config)
+    if not os.path.isdir(folder):
+        return
+    prefix = 'lde:resources:'
+    with maintenance.locked(folder):  # no maintenance command runs meanwhile
+        records = {resource: (owner, 'recorded') for resource, owner in maintenance.read_records(folder).items()}
+        for state in read_pending_journals(folder):  # journals of external recovery adapters
+            # LDE's own mark for a damaged journal is recorded, so a repaired journal replaces or ends it.
+            records.setdefault(state['resource'], (state['owner'], 'recorded' if state.get('damaged') else ''))
+        for base in await aioredis_store.hkeys(maintenance.RECORDED):
+            if base.startswith(prefix):
+                records.setdefault(base[len(prefix):], ('', ''))
+        for resource, (owner, kind) in sorted(records.items()):
+            current, ended = await aioredis_store.eval(maintenance.RECONCILE, 1, prefix + resource, owner, kind)
+            if ended:
+                logger.warning('[%s] Ended a maintenance restored without its record (an earlier copy of '
+                               'Redis); the resource reopens when its laboratory proves it free', resource)
+            elif owner and current != owner:
+                # Never replace an adapter's maintenance: the resource stays in maintenance either way.
+                logger.error('[%s] Maintenance by %s found while restoring %s; keeping it', resource, current, owner)
+
 
 class AsyncLuaScripts:
     """

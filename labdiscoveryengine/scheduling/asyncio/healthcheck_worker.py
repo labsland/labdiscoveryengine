@@ -94,16 +94,18 @@ class ResourceHealthchecksWorker:
         """
         keys = self.resource_keys
         run_id = (await aioredis_store.info('server'))['run_id']
-        verified, owner, maintenance = await aioredis_store.mget(keys.verified(), keys.assigned(), keys.maintenance())
+        verified, owner, maintenance, cycle = await aioredis_store.mget(
+            keys.verified(), keys.assigned(), keys.maintenance(), keys.maintenance_cycle())
         if verified == run_id:
             self.hold = None
             return False
         if run_id != scheduler_redis.current_generation:
             return True  # The scheduler is still retiring the previous generation's work.
-        if self.hold is None or (self.hold['run_id'], self.hold['owner']) != (run_id, owner):
+        if self.hold is None or (self.hold['run_id'], self.hold['owner'], self.hold['cycle']) != (run_id, owner, cycle):
+            # Anything changing, including an ended maintenance, restarts the rule.
             failures = int(await aioredis_store.get(keys.failures()) or 0)
-            self.hold = dict(run_id=run_id, owner=owner, since=time.monotonic(), free_since=None, warned=None,
-                             failures=failures)
+            self.hold = dict(run_id=run_id, owner=owner, cycle=cycle, since=time.monotonic(), free_since=None,
+                             warned=None, failures=failures)
         if maintenance:
             # Nothing is asked to the laboratory during maintenance.
             self.hold['free_since'] = None
@@ -131,7 +133,7 @@ class ResourceHealthchecksWorker:
             return True
         if started - self.hold['free_since'] < FREE_SEPARATION:
             return True
-        result = await aioredis_store.eval(REOPEN, 1, keys.base(), run_id, owner or '')
+        result = await aioredis_store.eval(REOPEN, 1, keys.base(), run_id, owner or '', cycle or '')
         self.hold = None
         if result == 1:
             if self._proofs():

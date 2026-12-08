@@ -10,8 +10,9 @@ class Config:
     SECRET_KEY: str = os.environ.get('SECRET_KEY') or 'secret'
 
     REDIS_URL: str = os.environ.get('REDIS_URL') or 'redis://localhost:6379/0'
-    SERIAL_RECOVERY_STATE_DIR: Optional[str] = os.environ.get('SERIAL_RECOVERY_STATE_DIR')
-    SERIAL_RECOVERY_RESOURCES: str = os.environ.get('SERIAL_RECOVERY_RESOURCES') or ''
+    # Durable maintenance registry; by default <LABDISCOVERYENGINE_DIRECTORY>/maintenance.
+    MAINTENANCE_STATE_DIR: Optional[str] = (os.environ.get('MAINTENANCE_STATE_DIR')
+                                            or os.environ.get('SERIAL_RECOVERY_STATE_DIR'))
 
     # Independent of backend replies; starts at atomic resource assignment.
     RESERVATION_INITIALIZATION_TIMEOUT: float = float(os.environ.get('RESERVATION_INITIALIZATION_TIMEOUT') or '300')
