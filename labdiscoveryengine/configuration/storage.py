@@ -197,6 +197,7 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     get_config('DEFAULT_RESOURCE_PASSWORD'),
                 )
                 resource_features = resource_data.get('features') or []
+                _reject_retired_keys(resource_identifier, resource_data)
                 resource_healthchecks: List[Healthcheck] = _parse_healthchecks_config(resource_data.get('healthchecks')) or []
                 resource_cameras: List[Camera] = _parse_cameras_config(resource_data.get('cameras')) or []
                 resource_api = resource_data.get('api') or 'labdiscoverylib'
@@ -214,11 +215,6 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
                     if not isinstance(resource_feature, str):
                         raise InvalidConfigurationValueError(f"Resource {resource_identifier} has an invalid feature (must be str): {resource_feature}")
 
-                for retired in ('recover_rejected_starts', 'expired_session_recovery'):
-                    if retired in resource_data:
-                        # Replaced by the single reopening rule; kept loadable for existing files.
-                        logging.getLogger(__name__).warning('%s: %s is ignored; resources reopen when '
-                            'their laboratory proves them free', resource_identifier, retired)
                 configuration.resources[resource_identifier] = Resource(
                     identifier=resource_identifier,
                     url=resource_url,
@@ -335,9 +331,30 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
         
     return configuration
 
+# Retired recovery settings. They are refused rather than ignored: a file that
+# still names one expects a gate that no longer exists.
+RETIRED_RESOURCE_KEYS = ('recover_rejected_starts', 'expired_session_recovery')
+RETIRED_HEALTHCHECK_KEYS = ('recovery_only',)
+
+
+def _reject_retired_keys(resource_identifier, resource_data):
+    for key in RETIRED_RESOURCE_KEYS:
+        if key in resource_data:
+            raise InvalidConfigurationValueError(
+                f"Resource {resource_identifier}: '{key}' was retired; remove it. A withdrawn resource "
+                "reopens after the reopen_after of its laboratories and two passing health checks")
+    for identifier, properties in (resource_data.get('healthchecks') or {}).items():
+        for key in RETIRED_HEALTHCHECK_KEYS:
+            if isinstance(properties, dict) and key in properties:
+                raise InvalidConfigurationValueError(
+                    f"Resource {resource_identifier}: healthcheck {identifier} sets '{key}', the retired "
+                    "native-idle proof; remove that check. A withdrawn resource reopens after the "
+                    "reopen_after of its laboratories and two passing health checks")
+
+
 def _warn_short_reopen(configuration: StoredConfiguration):
-    """Warn (only) when a resource without a native-idle check may reopen before
-    the longest session of its laboratories could have ended."""
+    """Warn (only) when a resource may reopen before the longest session of its
+    laboratories could have ended."""
     log = logging.getLogger(__name__)
     sessions_of = {}
     for key, lab in configuration.laboratories.items():
@@ -351,8 +368,6 @@ def _warn_short_reopen(configuration: StoredConfiguration):
                         lab.identifier, lab.max_time)
         sessions_of[key] = session
     for name, resource in configuration.resources.items():
-        if any(isinstance(check, JsonSuccessHealthcheck) and check.recovery_only for check in resource.healthchecks):
-            continue
         labs = {key: lab for key, lab in configuration.laboratories.items() if name in lab.resources}
         sessions = [(sessions_of[key], str(lab.identifier)) for key, lab in labs.items() if sessions_of[key] is not None]
         if not sessions:
@@ -394,13 +409,10 @@ def _parse_healthchecks_config(config: Optional[dict]) -> List[Healthcheck]:
             result.append(RobotcheckerHealthcheck(identifier=healthcheck_identifier, url=healthcheck_url, timeout=timeout))
         elif healthcheck_type == 'json-success':
             idle_only = healthcheck_properties.get('idle_only', False)
-            recovery_only = healthcheck_properties.get('recovery_only', False)
             if not isinstance(idle_only, bool):
                 raise InvalidConfigurationValueError('json-success idle_only must be a boolean')
-            if not isinstance(recovery_only, bool) or recovery_only and not idle_only:
-                raise InvalidConfigurationValueError('json-success recovery_only requires idle_only')
             result.append(JsonSuccessHealthcheck(identifier=healthcheck_identifier, url=healthcheck_url,
-                                                 timeout=timeout, idle_only=idle_only, recovery_only=recovery_only))
+                                                 timeout=timeout, idle_only=idle_only))
         else:
             result.append(HttpHealthcheck(identifier=healthcheck_identifier, url=healthcheck_url, timeout=timeout))
 
@@ -514,8 +526,8 @@ def create_deployment_folder(directory: pathlib.Path, force: bool = False):
             "  display_name: Dummy Lab # optional",
             "  category: Dummy laboratories # optional",
             "  max_time: 300 # optional, maximum time users can use the lab, in seconds",
-            "  # optional: if its resources have no native-idle check, after a failure or a restart of the",
-            "  # reservation Redis they stay withdrawn this many seconds (or never) before their checks count;",
+            "  # optional: after a failure or a restart of the reservation Redis, its resources stay",
+            "  # withdrawn this many seconds (or never) before their checks count;",
             "  # cover the longest session and its cleanup (default: DEFAULT_REOPEN_AFTER, 600)",
             "  # reopen_after: 600",
             "  image: https://example.com/wherever/is/your/logo.jpg # optional",

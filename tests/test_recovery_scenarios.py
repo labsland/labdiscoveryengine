@@ -1,9 +1,9 @@
 """Recovery without operator commands, against a real Redis and simulated laboratories.
 
 Redis is configured like the installer's verified store: every write is fsynced and a
-truncated last write is accepted. The laboratories keep the native-idle contract: they
-reject a start received more than 30 s after its timestamp, end each session at
-timestamp + length, and report "free" only with no session or tunnel left.
+truncated last write is accepted. The laboratories reject a start received more than 30 s
+after its timestamp, end each session at timestamp + length, and answer their /healthcheck
+while connected. Their reopen_after covers the longest session and its tunnel.
 
 Four boards: one in a session with a tunnel, one healthy, one in maintenance and one
 disconnected. Four losses: a half-written last write, a confirmed owner lost, an empty
@@ -40,6 +40,8 @@ TESTS = Path(__file__).resolve().parent
 LUA = TESTS.parent / 'labdiscoveryengine/lua'
 BOARDS = {'session': 'weblablib', 'healthy': 'weblablib',
           'maintenance': 'labdiscoverylib', 'disconnected': 'labdiscoverylib'}
+MAX_TIME, TUNNEL = 180, 30
+REOPEN_AFTER = 240  # covers MAX_TIME + TUNNEL
 
 
 class Store:
@@ -100,11 +102,11 @@ class Clock:
 
 
 class Board:
-    """One board of a laboratory, keeping the native-idle contract."""
+    """One board of a laboratory."""
     def __init__(self, clock, user_stays=.5, tunnel=0):
         self.clock, self.user_stays, self.tunnel = clock, user_stays, tunnel
         self.connected, self.lose_next_answer = True, False
-        self.sessions, self.overlaps, self.idle_queries = {}, [], 0
+        self.sessions, self.overlaps, self.health_queries = {}, [], 0
 
     def users(self):
         return [session['user'] for session in self.sessions.values()]
@@ -136,13 +138,13 @@ class Board:
 class Laboratories:
     def __init__(self, clock):
         self.boards = {name: Board(clock) for name in BOARDS}
-        self.boards['session'] = Board(clock, user_stays=None, tunnel=30)
+        self.boards['session'] = Board(clock, user_stays=None, tunnel=TUNNEL)
         app = web.Application()
         for prefix, finish in (('weblab', 'POST'), ('ldl', 'DELETE')):
             app.router.add_post('/{board}/%s/sessions/' % prefix, self.start)
             app.router.add_get('/{board}/%s/sessions/{session}/status' % prefix, self.status)
             app.router.add_route(finish, '/{board}/%s/sessions/{session}' % prefix, self.finish)
-        app.router.add_get('/{board}/native-idle', self.idle)
+        app.router.add_get('/{board}/healthcheck', self.health)
         self.runner = web.AppRunner(app)
 
     def board(self, request):
@@ -170,12 +172,12 @@ class Laboratories:
         self.board(request).sessions[request.match_info['session']]['closed'] = True
         return web.json_response({'should_finish': -1})
 
-    async def idle(self, request):
+    async def health(self, request):
         board = self.board(request)
-        board.idle_queries += 1
+        board.health_queries += 1
         if not board.connected:
             raise web.HTTPServiceUnavailable()
-        return web.json_response({'success': True, 'idle': not board.busy()})
+        return web.json_response({'success': True})
 
 
 class Current:
@@ -198,10 +200,10 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         base = 'http://127.0.0.1:%d/' % self.labs.runner.addresses[0][1]
         self.resources = {name: Resource(
             identifier=name, url=base + name, login='lde', password='lde', features=[], cameras=[], api=api,
-            healthchecks=[JsonSuccessHealthcheck('native-idle', base + name + '/native-idle', timeout=2,
-                                                 idle_only=True, recovery_only=True)])
+            healthchecks=[JsonSuccessHealthcheck('pdls', base + name + '/healthcheck', timeout=2, idle_only=True)])
             for name, api in BOARDS.items()}
-        laboratory = SimpleNamespace(identifier='boards', category='test', resources=list(BOARDS), max_time=180)
+        laboratory = SimpleNamespace(identifier='boards', category='test', resources=list(BOARDS),
+                                     max_time=MAX_TIME, reopen_after=REOPEN_AFTER)
         config = SimpleNamespace(laboratories={'boards': laboratory}, resources=self.resources)
 
         class Now(datetime.datetime):
@@ -278,7 +280,7 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         return {name for name, worker in self.workers.items() if await worker.check_hold()}
 
     async def reopen(self, *names):
-        """Two "free" answers at least 60 s apart reopen the boards."""
+        """Two passing answers at least 60 s apart reopen the boards."""
         self.assertTrue(set(names) <= await self.withdrawn())
         self.clock.offset += 61
         self.assertFalse(set(names) & await self.withdrawn())
@@ -286,7 +288,7 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
     async def scenario(self, loss):
         sync, boards = self.store.sync, self.labs.boards
         for name in BOARDS:
-            sync.set('lde:resources:%s:verified' % name, self.run_id)  # All proven free earlier.
+            sync.set('lde:resources:%s:verified' % name, self.run_id)  # All reopened earlier.
         token = uuid.uuid4().hex
         self.assertTrue(maintenance.acquire(sync, 'maintenance', token, folder=self.state))
 
@@ -300,7 +302,7 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         before_owner = self.store.copy()
 
         # A student is in a session with a tunnel; another waits for the same board.
-        self.enqueue('old-student', 'session', 180)
+        self.enqueue('old-student', 'session', MAX_TIME)
         self.assertEqual(self.assign('session'), 'old-student')
         old = asyncio.ensure_future(self.processor('session', 'old-student').process())
         await self.until(lambda: sync.hget('lde:reservations:old-student', 'status') == 'ready')
@@ -335,10 +337,19 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(state[3])
         self.assertEqual(sync.get('lde:resources:maintenance:maintenance'), token)
 
-        # The healthy board reopens by itself and serves a new student, while the late start fails.
+        # Nothing reopens, and no laboratory is asked, during reopen_after.
+        self.assertEqual(await self.withdrawn(), set(BOARDS))
+        self.clock.offset += REOPEN_AFTER - 5
+        self.assertEqual(await self.withdrawn(), set(BOARDS))
+        self.assertEqual(sum(board.health_queries for board in boards.values()), 0)
+
+        # Then the connected boards reopen by themselves, the session board only after its
+        # laboratory ended the session and its tunnel, and the late start fails.
+        self.clock.offset += 5
         self.assertEqual(await self.withdrawn(), set(BOARDS))
         self.clock.offset += 61
-        self.assertEqual(await self.withdrawn(), {'session', 'maintenance', 'disconnected'})
+        self.assertEqual(await self.withdrawn(), {'maintenance', 'disconnected'})
+        self.assertFalse(boards['session'].busy())
         self.enqueue('new-student', 'healthy')
         self.assertEqual(self.assign('healthy'), 'new-student')
         boards['healthy'].user_stays = 1
@@ -352,11 +363,6 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         self.enqueue('next-student', 'healthy')
         await self.run_session('healthy', 'next-student')
 
-        # The session board stays withdrawn until the laboratory has ended the session and its tunnel.
-        self.clock.offset += 100
-        self.assertIn('session', await self.withdrawn())
-        self.clock.offset += 60
-        await self.reopen('session')
         self.enqueue('after-student', 'session')
         await self.run_session('session', 'after-student')
 
@@ -368,8 +374,11 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         await self.run_session('disconnected', 'reconnected-student')
 
         # Maintenance kept its board apart, and its laboratory was never asked.
-        self.assertEqual(boards['maintenance'].idle_queries, 0)
+        # Its end starts the wait again.
+        self.assertEqual(boards['maintenance'].health_queries, 0)
         self.assertTrue(maintenance.release_verified(sync, 'maintenance', token, folder=self.state))
+        self.assertIn('maintenance', await self.withdrawn())
+        self.clock.offset += REOPEN_AFTER
         await self.reopen('maintenance')
         self.enqueue('after-maintenance', 'maintenance')
         await self.run_session('maintenance', 'after-maintenance')
@@ -396,7 +405,7 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         sync, board, worker = self.store.sync, self.labs.boards['healthy'], self.workers['healthy']
         sync.set('lde:resources:healthy:verified', self.run_id)
         board.user_stays, board.lose_next_answer = None, True
-        self.enqueue('first-student', 'healthy', 180)
+        self.enqueue('first-student', 'healthy', MAX_TIME)
         self.assertEqual(self.assign('healthy'), 'first-student')
         await asyncio.wait_for(self.processor('healthy', 'first-student').process(), 15)
         self.assertEqual(board.users(), ['first-student'])
@@ -407,7 +416,7 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.assign('healthy'))
             self.assertTrue(await worker.check_hold())
             self.clock.offset += 50
-        self.clock.offset += 100  # The laboratory ends the session at its timestamp + length.
+        self.clock.offset += 100  # reopen_after covers the session: the laboratory ends it at timestamp + length.
         await self.reopen('healthy')
         board.user_stays = .5
         await self.run_session('healthy', 'second-student')

@@ -136,7 +136,7 @@ Then, various parameters:
    * - ``max_time``
      - Maximum time that users can use the lab, in seconds, in a single session.
    * - ``reopen_after``
-     - Only for resources without a native-idle check (see ``docs/idle-readiness-health.md``).
+     - See ``docs/idle-readiness-health.md``.
        After a failure that LDE cannot confirm cleaned up, or a restart of the reservation Redis,
        its resources stay withdrawn this many seconds before their health checks count; ``0``
        does not wait, and ``never`` keeps them withdrawn until the configuration changes and LDE

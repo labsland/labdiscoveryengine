@@ -29,46 +29,16 @@ quarantine, and backend cleanup confirmation still govern admission. This option
 does not make failed cleanup healthy, remove owners, or shorten cleanup. An idle
 sample is retried on the regular health-check interval (currently30 seconds).
 
-## Proving a resource free (`recovery_only`)
+## Reopening a withdrawn resource
 
 A resource is withdrawn whenever LDE cannot confirm that a session ended (a
 start with an unknown outcome, a cleanup that failed) and, for every resource,
 at the start of each Redis generation. Its owner stays assigned meanwhile.
 
-A `json-success` check with `idle_only: true` and `recovery_only: true` is the
-laboratory's proof that the resource is free. LDE queries it only while the
-resource is withdrawn, never for ordinary health:
-
-```yaml
-healthchecks:
-  native-idle:
-    type: json-success
-    url: http://backend/healthcheck/native-idle
-    timeout: 5
-    idle_only: true
-    recovery_only: true
-```
-
-The endpoint must be passive and answer HTTP 200 with `{"success": true,
-"idle": true}` only when the resource has no session, access or pending work,
-is restored, and no start can still act on it. Laboratories must reject any
-start received more than 30 seconds after the time it carries
-(`priority.queue.slot.start.timestamp` for weblablib, `schedule.start` for
-labdiscoverylib) and end every session by themselves when its slot is over.
-
-LDE reopens the resource after two "free" answers, the second one asked at
-least 60 seconds after the first one arrived, if its owner, the Redis
-generation and the absence of maintenance did not change in between. The
-previous owner is released in the same atomic step. During maintenance the
-laboratory is not asked at all.
-If it fails again after reopening, LDE waits longer each time (5 minutes,
-doubling up to one hour) and warns in the log and in the resource health.
-A laboratory that does not answer keeps the resource withdrawn until it does.
-
-A resource without such a check cannot prove that a session ended, so it
-first waits the `reopen_after` of its laboratories (the largest one if several
-share it), counted from its withdrawal or from the start of the generation,
-without asking its laboratory. The default is `DEFAULT_REOPEN_AFTER`, 600 seconds:
+Nothing proves that a session ended, so the resource first waits the
+`reopen_after` of its laboratories (the largest one if several share it),
+counted from its withdrawal or from the start of the generation, without
+asking its laboratory. The default is `DEFAULT_REOPEN_AFTER`, 600 seconds:
 
 ```yaml
 # laboratories.yml
@@ -78,13 +48,23 @@ robot-lab:
   resources: [robot-1]
 ```
 
-Then the same rule applies to its ordinary checks: all of them must pass twice,
-60 seconds apart, with the same owner and generation and no maintenance. A
-resource with no checks reopens 60 seconds after the wait. This applies with
-or without an owner, even one whose session could not be confirmed finished.
-LDE warns when it reopens. With `never` the resource stays withdrawn with a
-warning until its configuration changes (a number of seconds, or a native-idle
-check) and LDE restarts. A restart of LDE starts the wait again.
+Then all of its checks must pass twice, the second one asked at least 60
+seconds after the first one arrived, with the same owner and generation and no
+maintenance. The previous owner is released in the same atomic step. During
+maintenance the laboratory is not asked at all. A resource with no checks
+reopens 60 seconds after the wait. This applies with or without an owner, even
+one whose session could not be confirmed finished. LDE warns when it reopens.
+If it fails again after reopening, the wait grows: 5 minutes, doubling with
+each failure up to one hour, or its `reopen_after` if that is longer. With `never` the resource stays withdrawn
+with a warning until its configuration changes to a number of seconds and LDE
+restarts. A restart of LDE starts the wait again.
+Laboratories must reject any start received more than 30 seconds after the
+time it carries (`priority.queue.slot.start.timestamp` for weblablib,
+`schedule.start` for labdiscoverylib).
 When the wait is shorter than the longest `max_time` of those laboratories, LDE
 warns at configuration load that the resource may reopen while an earlier
 session is still open, and keeps starting.
+
+The native-idle proof (`recovery_only: true`), `recover_rejected_starts` and
+`expired_session_recovery` were retired. LDE refuses to load a configuration
+that still names any of them, rather than run without the gate it expects.

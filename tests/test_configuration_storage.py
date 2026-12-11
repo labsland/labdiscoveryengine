@@ -1,6 +1,7 @@
 import datetime
 import math
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -191,17 +192,14 @@ class ConfigurationStorageTestCase(unittest.TestCase):
                 self._laboratories("", f"lab:\n  resources: [resource-1]\n  reopen_after: {wrong}\n")
 
     def test_a_wait_shorter_than_a_session_only_warns(self):
-        proof = ("  healthchecks:\n    proof:\n      type: json-success\n      url: http://example.invalid/idle\n"
-                 "      idle_only: true\n      recovery_only: true\n")
-        resources = "".join(f"{name}:\n  url: http://example.invalid/{name}\n  login: lde\n  password: x\n{extra}"
-                            for name, extra in (("short", ""), ("covered", ""), ("never", ""), ("native", proof),
-                                                ("shared", "")))
+        resources = "".join(f"{name}:\n  url: http://example.invalid/{name}\n  login: lde\n  password: x\n"
+                            for name in ("short", "covered", "never", "shared"))
         # A shared resource waits the longest reopen_after of its laboratories.
         labs = "".join(f"{name}:\n  max_time: {max_time}\n  resources: [{resource}]\n{extra}"
                        for name, max_time, resource, extra in (
                            ("long-session", 2400, "short", ""), ("brief", 60, "covered", ""),
                            ("waits-it-out", 2400, "covered", "  reopen_after: 2700\n"),
-                           ("manual", 2400, "never", "  reopen_after: never\n"), ("proven", 2400, "native", ""),
+                           ("manual", 2400, "never", "  reopen_after: never\n"),
                            ("unreadable", "15min", "never", ""),
                            # A numeric name and a NaN duration still neither stop the load nor hide a warning.
                            (2026, ".nan", "shared", ""), ("normal", 2400, "shared", "")))
@@ -215,7 +213,7 @@ class ConfigurationStorageTestCase(unittest.TestCase):
             app.config["LABDISCOVERYENGINE_DIRECTORY"] = str(directory)
             with app.app_context(), self.assertLogs('labdiscoveryengine.configuration.storage', 'WARNING') as logs:
                 configuration = get_latest_configuration()
-        self.assertEqual(len(configuration.laboratories), 8)  # it still loads
+        self.assertEqual(len(configuration.laboratories), 7)  # it still loads
         self.assertEqual(logs.output, [
             "WARNING:labdiscoveryengine.configuration.storage:unreadable: max_time '15min' is not a number of "
             "seconds; it is left out of the reopen_after check",
@@ -225,6 +223,29 @@ class ConfigurationStorageTestCase(unittest.TestCase):
             'it waits 600 s (reopen_after of long-session), but sessions of long-session last up to 2400 s',
             'WARNING:labdiscoveryengine.configuration.storage:shared may reopen with an earlier session still open: '
             'it waits 600 s (reopen_after of 2026, normal), but sessions of normal last up to 2400 s'])
+
+    def test_retired_recovery_settings_refuse_to_load(self):
+        check = "  healthchecks:\n    pdls:\n      type: json-success\n      url: http://example.invalid/healthcheck\n"
+        for extra, message in (
+                ("  recover_rejected_starts: true\n", "resource-1: 'recover_rejected_starts' was retired"),
+                ("  expired_session_recovery:\n    grace_seconds: 600\n",
+                 "resource-1: 'expired_session_recovery' was retired"),
+                (check + "      idle_only: true\n      recovery_only: true\n",
+                 "resource-1: healthcheck pdls sets 'recovery_only', the retired native-idle proof"),
+                (check + "      recovery_only: false\n",
+                 "resource-1: healthcheck pdls sets 'recovery_only'")):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmpdir:
+                directory = Path(tmpdir)
+                (directory / "configuration.yml").write_text("SECRET_KEY: x\n", encoding="utf-8")
+                (directory / "resources.yml").write_text(
+                    "resource-1:\n  url: http://example.invalid/lab\n  login: lde\n  password: x\n" + extra,
+                    encoding="utf-8")
+                (directory / "laboratories.yml").write_text("lab:\n  resources: [resource-1]\n", encoding="utf-8")
+                (directory / "credentials.yml").write_text("administrators: {}\nexternal: {}\n", encoding="utf-8")
+                app = Flask(__name__)
+                app.config["LABDISCOVERYENGINE_DIRECTORY"] = str(directory)
+                with app.app_context(), self.assertRaisesRegex(InvalidConfigurationValueError, re.escape(message)):
+                    get_latest_configuration()
 
     def test_get_latest_configuration_prunes_removed_entries_on_reload(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -19,8 +19,8 @@ class Config:
     # Seconds a queued request survives without a status poll; 0 keeps it until it is served or cancelled.
     RESERVATION_QUEUE_IDLE_TIMEOUT: float = float(os.environ.get('RESERVATION_QUEUE_IDLE_TIMEOUT') or '0')
     DEFAULT_MAX_TIME: float = float(os.environ.get('DEFAULT_MAX_TIME') or '300')
-    # Seconds a resource that cannot prove itself free (no native-idle check) stays
-    # withdrawn before its checks count, or 'never'. Laboratories override it with reopen_after.
+    # Seconds a withdrawn resource waits before its checks count, or 'never'.
+    # Laboratories override it with reopen_after.
     DEFAULT_REOPEN_AFTER: str = os.environ.get('DEFAULT_REOPEN_AFTER') or '600'
     DEFAULT_RESOURCE_LOGIN: Optional[str] = os.environ.get('DEFAULT_RESOURCE_LOGIN')
     DEFAULT_RESOURCE_PASSWORD: Optional[str] = os.environ.get('DEFAULT_RESOURCE_PASSWORD')

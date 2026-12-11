@@ -63,16 +63,10 @@ class RobotcheckerHealthcheck(HttpHealthcheck):
     pass
 
 class JsonSuccessHealthcheck(HttpHealthcheck):
-    """Opt-in passive endpoint requiring HTTP 200 and JSON success=true.
-
-    With recovery_only, it is the laboratory's proof that the resource is free
-    (success=true and idle=true), consulted only while the resource is withdrawn.
-    """
-    def __init__(self, identifier: str, url: str, timeout: float = 10, idle_only: bool = False,
-                 recovery_only: bool = False):
+    """Opt-in passive endpoint requiring HTTP 200 and JSON success=true."""
+    def __init__(self, identifier: str, url: str, timeout: float = 10, idle_only: bool = False):
         super().__init__(identifier, url, timeout)
         self.idle_only = idle_only
-        self.recovery_only = recovery_only
 
 class Camera:
     """
@@ -145,5 +139,5 @@ class Laboratory(NamedTuple):
     image: str
     features: Set[str]
     bypass_resource_health: bool = False
-    # Without a native-idle check: seconds its resources stay withdrawn before their checks count.
+    # Seconds its resources stay withdrawn before their checks count.
     reopen_after: float = REOPEN_AFTER

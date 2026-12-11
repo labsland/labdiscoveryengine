@@ -78,11 +78,14 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         await self.worker.check_robotchecker_health()
         self.assertEqual(await self.store.hgetall(self.worker.resource_keys.health()),{'status':'healthy','checked_at':'original'})
 
-    # The single reopening rule: a withdrawn resource returns only after its
-    # laboratory reports it free twice, far enough apart, with nothing changed.
+    # The single reopening rule: a withdrawn resource waits the reopen_after of its
+    # laboratories, then returns once its checks pass twice, far enough apart,
+    # with nothing changed.
 
     async def withdrawn(self, owner=None, answers=None, **record):
-        """Withdraw board-1 in the current generation, with a controlled clock and laboratory."""
+        """Withdraw board-1 in the current generation, with a controlled clock and laboratory.
+
+        Its laboratory waits reopen_after 0, so its checks count at once."""
         from labdiscoveryengine.scheduling.asyncio import healthcheck_worker, redis as scheduler_redis
         run_id = (await self.store.info('server'))['run_id']
         self.now = 1000.0
@@ -91,28 +94,37 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
                         patch.object(healthcheck_worker, 'time', SimpleNamespace(monotonic=lambda: self.now))):
             patcher.start(); self.addCleanup(patcher.stop)
         self.worker.hold = None
-        self.worker.resource = SimpleNamespace(healthchecks=[
-            JsonSuccessHealthcheck('native-idle', 'http://unused.invalid', idle_only=True, recovery_only=True)])
-
         self.slow = 0
-
-        async def answer(check, require_idle):
-            self.assertTrue(require_idle)
-            self.asked = getattr(self, 'asked', 0) + 1
-            self.now += self.slow  # the answer arrives this much later
-            return SimpleNamespace(status=self.answers.pop(0) if self.answers else 'healthy')
-        self.worker._run_json_success_healthcheck = answer
+        self.checks([JsonSuccessHealthcheck('pdls', 'http://unused.invalid', idle_only=True)],
+                    {'lab': SimpleNamespace(reopen_after=0, resources=['board-1'])})
         if owner:
             await self.store.set(self.worker.resource_keys.assigned(), owner)
             await self.store.hset('lde:reservations:' + owner, mapping=dict(record, generation=run_id))
         return run_id
+
+    def checks(self, checks, laboratories, config=None):
+        """board-1 answers its checks as queued by check_at."""
+        from labdiscoveryengine.scheduling.asyncio import healthcheck_worker
+        for patcher in (patch.object(healthcheck_worker, 'lde_config', SimpleNamespace(laboratories=laboratories)),
+                        patch.object(healthcheck_worker, 'current_app', SimpleNamespace(config=config or {}))):
+            patcher.start(); self.addCleanup(patcher.stop)
+        self.worker.resource = SimpleNamespace(healthchecks=checks)
+        self.collected = 0
+
+        async def collect(require_all):
+            self.assertTrue(require_all)
+            self.collected += 1
+            self.now += self.slow  # the answer arrives this much later
+            status = self.answers.pop(0) if self.answers else 'healthy'
+            return status, 'robot: down' if status == 'broken' else None, 'configured-checks'
+        self.worker._collect_health = collect
 
     async def check_at(self, now, answer='healthy'):
         self.now = now
         self.answers[:] = [answer]  # the laboratory's answer if it is asked at this time
         return await self.worker.check_hold()
 
-    async def test_held_owner_reopens_after_two_separated_free_answers(self):
+    async def test_held_owner_reopens_after_two_separated_passing_answers(self):
         keys = self.worker.resource_keys
         run_id = await self.withdrawn('old', status='ready', reconciliation_required='1', session_id='s')
         self.assertTrue(await self.check_at(1000))
@@ -139,33 +151,14 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.check_at(1115))
         self.assertIsNone(await self.store.get(keys.assigned()))
 
-    def without_native_idle(self, checks, laboratories, config=None):
-        """board-1 answers only its ordinary checks, as queued by check_at."""
-        from labdiscoveryengine.scheduling.asyncio import healthcheck_worker
-        for patcher in (patch.object(healthcheck_worker, 'lde_config', SimpleNamespace(laboratories=laboratories)),
-                        patch.object(healthcheck_worker, 'current_app', SimpleNamespace(config=config or {}))):
-            patcher.start(); self.addCleanup(patcher.stop)
-        self.worker.resource = SimpleNamespace(healthchecks=checks)
-        self.collected = 0
-
-        async def collect(require_all):
-            self.assertTrue(require_all)
-            self.collected += 1
-            self.now += self.slow
-            status = self.answers.pop(0) if self.answers else 'healthy'
-            return status, None if status == 'healthy' else 'robot: down', 'robotchecker'
-        if checks:
-            self.worker._collect_health = collect
-
     def robot(self, **reopen_after):
-        from labdiscoveryengine.data import RobotcheckerHealthcheck
-        self.without_native_idle([RobotcheckerHealthcheck('robot', 'http://unused.invalid')], {
+        self.checks([RobotcheckerHealthcheck('robot', 'http://unused.invalid')], {
             name: SimpleNamespace(reopen_after=seconds, resources=['board-1']) for name, seconds in reopen_after.items()})
 
-    async def test_without_native_idle_any_owner_is_released_after_reopen_after(self):
+    async def test_any_owner_is_released_after_reopen_after(self):
         keys = self.worker.resource_keys
         run_id = await self.withdrawn('old', status='broken', reconciliation_required='1')
-        self.without_native_idle([RobotcheckerHealthcheck('robot', 'http://unused.invalid')], {
+        self.checks([RobotcheckerHealthcheck('robot', 'http://unused.invalid')], {
             'short': SimpleNamespace(reopen_after=300, resources=['board-1']),
             'long': SimpleNamespace(reopen_after=900, resources=['board-2', 'board-1']),
             'unrelated': SimpleNamespace(reopen_after=math.inf, resources=['board-2'])})
@@ -186,10 +179,10 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get(keys.verified()), run_id)
         self.assertEqual(await self.store.get(keys.failures()), '1')
 
-    async def test_without_native_idle_or_laboratories_the_default_is_600_seconds(self):
+    async def test_without_laboratories_the_default_is_600_seconds(self):
         keys = self.worker.resource_keys
         run_id = await self.withdrawn()  # a new generation; nobody owned it
-        self.without_native_idle([], {})
+        self.checks([], {})
         self.assertTrue(await self.check_at(1000))
         self.assertIn('waiting 600 s', await self.store.hget(keys.health(), 'message'))
         self.assertTrue(await self.check_at(1600))
@@ -217,7 +210,7 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get(keys.assigned()), 'old')
         self.assertIsNone(await self.store.get(keys.verified()))
 
-    async def test_a_proof_from_before_a_maintenance_never_counts(self):
+    async def test_an_answer_from_before_a_maintenance_never_counts(self):
         keys = self.worker.resource_keys
         await self.withdrawn('old', status='broken')
         self.assertTrue(await self.check_at(1000))
@@ -233,8 +226,9 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.check_at(1000))
         self.assertTrue(await self.check_at(1061, 'broken'))
         self.assertEqual(await self.store.hget(keys.health(), 'status'), 'broken')
-        self.assertIn('has not reported it free', await self.store.hget(keys.health(), 'message'))
+        self.assertIn('robot: down', await self.store.hget(keys.health(), 'message'))
         self.assertTrue(await self.check_at(1100, 'unknown'))
+        self.assertIn('its health checks do not pass', await self.store.hget(keys.health(), 'message'))
         self.assertTrue(await self.check_at(1200))
         self.assertTrue(await self.check_at(1259))
         self.assertEqual(await self.store.get(keys.assigned()), 'old')
@@ -248,7 +242,7 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         await self.store.set(keys.maintenance(), 'operator')
         for now in (1000, 1100, 1200):
             self.assertTrue(await self.check_at(now))
-        self.assertEqual(getattr(self, 'asked', 0), 0)  # the laboratory is not even asked
+        self.assertEqual(self.collected, 0)  # the laboratory is not even asked
         self.assertIn('under maintenance', await self.store.hget(keys.health(), 'message'))
         self.assertIsNone(await self.store.get(keys.verified()))
         # Maintenance acquired between the last answer and the release also wins.
@@ -289,5 +283,5 @@ class IdleHealthRedisTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(scheduler_redis, 'current_generation', 'previous'):
             for now in (1000, 1100):
                 self.assertTrue(await self.check_at(now))
-        self.assertEqual(getattr(self, 'asked', 0), 0)  # the laboratory was not even asked
+        self.assertEqual(self.collected, 0)  # the laboratory was not even asked
         self.assertEqual(await self.store.get(self.worker.resource_keys.assigned()), 'old')

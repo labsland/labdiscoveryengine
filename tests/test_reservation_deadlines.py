@@ -238,7 +238,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get(self.owner))
         self.assertEqual(self.store.get('lde:resources:resource-1:verified'), self.run_id)
 
-    async def test_rejected_then_reopened_by_the_laboratory_and_rebooked_over_http(self):
+    async def test_rejected_then_reopened_after_reopen_after_and_rebooked_over_http(self):
         from aiohttp import web
         from types import SimpleNamespace
         from labdiscoveryengine.data import JsonSuccessHealthcheck
@@ -246,7 +246,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
 
         requests = []
         rejected = True
-        idle = True
+        healthy = True
         async def start(request):
             requests.append('start')
             if rejected:
@@ -256,16 +256,16 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
         async def session(request):
             return web.json_response({'should_finish': -1} if request.method == 'GET' else {'message': 'Deleted'})
 
-        async def native_idle(request):
-            requests.append('idle')
-            return web.json_response({'success': True, 'idle': idle})
+        async def healthcheck(request):
+            requests.append('health')
+            return web.json_response({'success': healthy})
 
         app = web.Application()
         for prefix, verb in (('ldl', 'DELETE'), ('weblab', 'POST')):
             app.router.add_post('/' + prefix + '/sessions/', start)
             app.router.add_get('/' + prefix + '/sessions/native/status', session)
             app.router.add_route(verb, '/' + prefix + '/sessions/native', session)
-        app.router.add_get('/healthcheck/native-idle', native_idle)
+        app.router.add_get('/healthcheck', healthcheck)
         server = web.AppRunner(app)
         await server.setup()
         try:
@@ -276,12 +276,12 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(api=api):
                     self.store.flushdb()
                     requests.clear()
-                    rejected, idle, clock = True, True, [1000.0]
+                    rejected, healthy, clock = True, True, [1000.0]
                     self.p = build_processor()
                     self.p.resource = self.p.resource._replace(api=api, url=base_url, healthchecks=[
-                        JsonSuccessHealthcheck('native-idle', base_url + '/healthcheck/native-idle',
-                                               idle_only=True, recovery_only=True)])
-                    lab = SimpleNamespace(identifier=self.request.laboratory, category='test')
+                        JsonSuccessHealthcheck('pdls', base_url + '/healthcheck', idle_only=True)])
+                    lab = SimpleNamespace(identifier=self.request.laboratory, category='test',
+                                          reopen_after=120, resources=['resource-1'])
                     config = SimpleNamespace(laboratories={self.request.laboratory: lab},
                                              resources={'resource-1': self.p.resource})
                     self.claim(timeout=5)
@@ -294,10 +294,14 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                         await self.p.process()
                         self.assert_access_closed_and_owner_retained()
                         worker = checks.ResourceHealthchecksWorker('resource-1')
-                        # Busy, then free: the count starts at the first free answer.
-                        idle = False
+                        # Nothing is asked during its reopen_after.
                         self.assertTrue(await worker.check_hold())
-                        idle = True
+                        self.assertEqual(requests.count('health'), 0)
+                        clock[0] += 120
+                        # Failing, then passing: the count starts at the first passing answer.
+                        healthy = False
+                        self.assertTrue(await worker.check_hold())
+                        healthy = True
                         self.assertTrue(await worker.check_hold())
                         clock[0] += 59
                         self.assertTrue(await worker.check_hold())
@@ -317,7 +321,7 @@ class ReservationDeadlines(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(self.store.get(self.owner))
                         self.assertIsNone(self.store.get('lde:resources:resource-1:failures'))
                         self.assertEqual(requests.count('start'), 2)
-                        self.assertEqual(requests.count('idle'), 4)
+                        self.assertEqual(requests.count('health'), 4)
         finally:
             await server.cleanup()
 

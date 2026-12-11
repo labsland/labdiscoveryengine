@@ -21,7 +21,7 @@ from labdiscoveryengine.utils import lde_config
 logger = logging.getLogger(__name__)
 
 # Laboratories reject a start received more than 30 s after its timestamp, so two
-# "free" answers this far apart prove that no earlier start can still act.
+# passing answers this far apart leave no earlier start that can still act.
 FREE_SEPARATION = 60
 
 
@@ -88,9 +88,9 @@ class ResourceHealthchecksWorker:
         """The single reopening rule. Returns True while the resource is withdrawn.
 
         A resource is withdrawn after any unconfirmed cleanup and at the start
-        of every Redis generation. It reopens, keeping any maintenance, once its
-        laboratory reports it free twice with nothing changing in between. A
-        laboratory that cannot report "free" first waits its reopen_after.
+        of every Redis generation. It first waits the reopen_after of its
+        laboratories; then it reopens, keeping any maintenance, once its checks
+        pass twice with nothing changing in between.
         """
         keys = self.resource_keys
         run_id = (await aioredis_store.info('server'))['run_id']
@@ -117,8 +117,7 @@ class ResourceHealthchecksWorker:
             return True
         if time.monotonic() < self.hold['since'] + wait:
             # Nothing is asked before the wait ends, so no earlier answer can count.
-            reason = 'it failed again after reopening' if self._proofs() else 'its laboratory cannot report it free'
-            await self._warn(f"{reason}; waiting {wait:g} s")
+            await self._warn(f"its laboratory cannot report it free; waiting {wait:g} s")
             return True
         started = time.monotonic()
         free, message = await self._confirm_free()
@@ -136,9 +135,7 @@ class ResourceHealthchecksWorker:
         result = await aioredis_store.eval(REOPEN, 1, keys.base(), run_id, owner or '', cycle or '')
         self.hold = None
         if result == 1:
-            if self._proofs():
-                how = 'its laboratory confirmed it is free'
-            elif self._checks():
+            if self._checks():
                 how = f'its checks passed twice after waiting {wait:g} s (its laboratory cannot confirm it free)'
             else:
                 how = f'by time, {wait:g} + {FREE_SEPARATION} s after its withdrawal (it has no checks)'
@@ -155,35 +152,20 @@ class ResourceHealthchecksWorker:
         await self.mark_as_broken(message, source='laboratory-free')
 
     def _checks(self):
-        """Ordinary checks: everything but the native-idle proof."""
         return [check for check in self.resource.healthchecks
-                if isinstance(check, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))
-                and not getattr(check, 'recovery_only', False)]
-
-    def _proofs(self):
-        return [check for check in self.resource.healthchecks
-                if isinstance(check, JsonSuccessHealthcheck) and check.recovery_only]
+                if isinstance(check, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))]
 
     async def _confirm_free(self):
-        proofs = self._proofs()
-        for check in proofs:
-            result = await self._run_json_success_healthcheck(check, require_idle=True)
-            if result.status != ResourceHealth.states.healthy:
-                return False, f'{check.identifier} has not reported it free'
-        if proofs:
-            return True, None
-        # A laboratory that cannot report "free": its ordinary checks (for
-        # example a robot checker) must pass, after its reopen_after.
+        # Its checks (for example the laboratory's /healthcheck or a robot
+        # checker) must all pass, after its reopen_after.
         status, message, source = await self._collect_health(require_all=True)
         if status == ResourceHealth.states.healthy or source == 'no-robotchecker':
             return True, None
         return False, message or 'its health checks do not pass'
 
     def _wait(self, failures):
-        """Seconds after withdrawal before any "free" answer counts (math.inf: never)."""
+        """Seconds after withdrawal before any passing answer counts (math.inf: never)."""
         wait = min(300 * 2 ** (failures - 1), 3600) if failures else 0
-        if self._proofs():
-            return wait
         # Nothing proves that a session ended, so each laboratory chooses how long to wait.
         waits = [lab.reopen_after for lab in lde_config.laboratories.values() if self.resource_name in lab.resources]
         return max([wait] + (waits or [reopen_after_seconds(current_app.config.get('DEFAULT_REOPEN_AFTER'))]))
@@ -193,7 +175,7 @@ class ResourceHealthchecksWorker:
         # cleanup. Opt-in deployments must not cache that transient failure as
         # idle hardware health. WATCH detects even an acquire/release cycle that
         # occurs entirely during the HTTP checks; a before/after GET cannot.
-        idle_only = any(isinstance(check, JsonSuccessHealthcheck) and check.idle_only and not check.recovery_only
+        idle_only = any(isinstance(check, JsonSuccessHealthcheck) and check.idle_only
                         for check in self.resource.healthchecks)
         # Maintenance also excludes probing endpoints that can touch hardware.
         if await aioredis_store.exists(self.resource_keys.maintenance()):
@@ -252,7 +234,7 @@ class ResourceHealthchecksWorker:
         messages = [state.message for state in states if state.message]
         return ResourceHealth.states.unknown, "; ".join(messages) or None, source
 
-    async def _run_json_success_healthcheck(self, healthcheck, *, require_idle=False):
+    async def _run_json_success_healthcheck(self, healthcheck):
         # Explicit opt-in: do not reinterpret existing generic HTTP camera/debug
         # links as scheduler gates. Only passive JSON status endpoints belong here.
         healthy = False
@@ -262,8 +244,6 @@ class ResourceHealthchecksWorker:
                     if response.status == 200:
                         payload = await response.json()
                         healthy = isinstance(payload, dict) and payload.get('success') is True
-                        if healthy and require_idle:
-                            healthy = payload.get('idle') is True
         except Exception:
             pass
         return ResourceHealth(resource=self.resource_name,
