@@ -117,7 +117,7 @@ if status == "pending" or status == "queued" then
         position = min_position
         status = "queued"
     else
-        -- Only report a lost queue for a complete request with no evidence of
+        -- Report exhausted candidates only for a complete request with no evidence of
         -- a start or owner. Preserve ambiguous legacy records for reconciliation.
         if #resources > 0 and redis.call('hexists', reservation_key, 'metadata') == 1 and
            redis.call('hexists', reservation_key, 'start_attempted') == 0 and
@@ -127,7 +127,7 @@ if status == "pending" or status == "queued" then
                     return {'pending', false, false, false, message or false, false}
                 end
             end
-            return {'unavailable', false, false, false, 'Reservation queue entry lost; please reserve again', false}
+            return {'unavailable', false, false, false, 'No resource remains available. Please reserve again.', false}
         end
         status = "pending"
     end

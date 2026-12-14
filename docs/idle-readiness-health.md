@@ -29,6 +29,19 @@ quarantine, and backend cleanup confirmation still govern admission. This option
 does not make failed cleanup healthy, remove owners, or shorten cleanup. An idle
 sample is retried on the regular health-check interval (currently30 seconds).
 
+## A failure while a request is queued
+
+The scheduler checks the most recent published health again when it claims
+the resource. A `broken` result drops only this resource from the pending
+request. The existing queues of other candidates remain usable. If none
+remain, the client receives `unavailable` and can reserve again. A new
+healthy result makes the resource eligible for new requests.
+
+A laboratory configured with `bypass_resource_health` keeps its exemption
+even on a shared resource. Ownership, maintenance and verification in the
+current Redis generation still apply. The scheduler does not probe the
+device during assignment or move sessions that have already started.
+
 ## Reopening a withdrawn resource
 
 A resource is withdrawn whenever LDE cannot confirm that a session ended (a

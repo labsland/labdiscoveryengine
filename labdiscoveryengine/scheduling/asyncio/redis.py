@@ -82,13 +82,14 @@ class AsyncLuaScripts:
                 script_content = f.read()
                 self._SCRIPT_INSTANCES[script_name] = aioredis_store.register_script(script_content)
 
-    async def assign_reservation_to_resource(self, resource_name: str):
+    async def assign_reservation_to_resource(self, resource_name: str, health_bypass_labs=()):
         """
         Atomically assign the next queued reservation of this generation, if any
         """
         return await self._run_lua_script(ScriptNames.assign_reservation_to_resource,
                                          args=[resource_name,
-                                               current_app.config.get('RESERVATION_INITIALIZATION_TIMEOUT', 300)])
+                                               current_app.config.get('RESERVATION_INITIALIZATION_TIMEOUT', 300),
+                                               *health_bypass_labs])
 
     async def expire_idle_reservations(self):
         return await self._run_lua_script(ScriptNames.manage_queue_wait, args=['sweep'])

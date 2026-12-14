@@ -34,6 +34,7 @@ from labdiscoveryengine.scheduling.asyncio import client as client_module
 from labdiscoveryengine.scheduling.asyncio import healthcheck_worker as checks
 from labdiscoveryengine.scheduling.asyncio import processor as processor_module
 from labdiscoveryengine.scheduling.asyncio import redis as scheduler_redis
+from labdiscoveryengine.scheduling.asyncio import resource_worker
 from labdiscoveryengine.scheduling.data import ReservationRequest
 
 TESTS = Path(__file__).resolve().parent
@@ -387,6 +388,32 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(board.overlaps, [], name)
             self.assertNotIn('late-student', board.users())
             self.assertNotIn('queued-student', board.users())
+
+    async def test_worker_honors_a_new_failed_check_and_the_configured_exception(self):
+        name = 'healthy'
+        self.store.sync.set('lde:resources:healthy:verified', self.run_id)
+        await self.workers[name].check_robotchecker_health()
+        request = self.enqueue('ordinary', name)
+        self.labs.boards[name].connected = False
+        await self.workers[name].check_robotchecker_health()
+        self.assertEqual(self.store.sync.hget('lde:resources:healthy:health', 'status'), 'broken')
+
+        # The device can accept starts again, but its last published result is still negative.
+        self.labs.boards[name].connected = True
+        exempt = request._replace(identifier='exempt', laboratory='service', user_identifier='exempt')
+        self.lua('store_reservation.lua', 'exempt', json.dumps(exempt.todict()), 'service',
+                 exempt.priority, 'exempt', '', name)
+        config = SimpleNamespace(resources=self.resources, laboratories={
+            'boards': SimpleNamespace(identifier='boards', category='test', resources=[name], bypass_resource_health=False),
+            'service': SimpleNamespace(identifier='service', category='test', resources=[name], bypass_resource_health=True),
+        })
+        await scheduler_redis.async_lua_scripts.initialize_asyncio_lua_scripts()
+        with patch.object(resource_worker, 'lde_config', config), patch.object(client_module, 'lde_config', config):
+            worker = resource_worker.ResourceWorker(name)
+            await asyncio.wait_for(worker.process_all_existing_reservations(), 10)
+        self.assertEqual(self.labs.boards[name].users(), ['exempt'])
+        self.assertEqual(self.lua('get_reservation_status.lua', 'ordinary')[0], 'unavailable')
+        self.assertEqual(self.lua('get_reservation_status.lua', 'exempt')[0], 'finished')
 
     async def test_half_written_last_write(self):
         await self.scenario('half-written last write')

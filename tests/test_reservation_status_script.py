@@ -141,6 +141,56 @@ class ReservationStatusLuaScriptTestCase(unittest.TestCase):
         self.redis.set('lde:resources:robot:assigned', 'orphan')
         self.assertEqual(self.script(args=['orphan'])[0], 'pending')
 
+    def test_health_failure_after_queueing_does_not_claim_or_lose_the_other_candidate(self):
+        self.store_reservation(keys=[IDLE_DEADLINES],
+                               args=['pool', '{}', 'lab', 0, 'student', 120, self.run, 'robot', 'peer'])
+        self.redis.hset('lde:resources:robot:health', 'status', 'broken')
+        self.assertIsNone(self.allocate(args=['robot']))
+        self.assertFalse(self.redis.exists('lde:resources:robot:assigned'))
+        self.assertFalse(self.redis.hexists('lde:reservations:pool', 'initialization_deadline'))
+        self.assertEqual(self.script(args=['pool'])[0], 'queued')
+        self.assertEqual(self.allocate(args=['peer']), 'pool')
+        self.assertEqual(self.redis.get('lde:resources:peer:assigned'), 'pool')
+        self.assertIsNone(self.redis.zscore(IDLE_DEADLINES, 'pool'))
+
+    def test_only_a_configured_bypass_lab_can_claim_a_broken_resource(self):
+        for lab in ('ordinary', 'privileged'):
+            self.store_reservation(keys=[IDLE_DEADLINES],
+                                   args=[lab, '{}', lab, 0, lab, 120, self.run, 'robot'])
+        self.redis.hset('lde:resources:robot:health', 'status', 'broken')
+        self.assertEqual(self.allocate(args=['robot', 60, 'different', 'privileged']), 'privileged')
+        self.assertEqual(self.script(args=['ordinary'])[0], 'unavailable')
+        self.assertEqual(self.redis.get('lde:resources:robot:assigned'), 'privileged')
+        self.assertFalse(self.redis.hexists('lde:reservations:ordinary', ':assigned'))
+
+    def test_last_candidate_fails_while_waiting_and_does_not_resurrect(self):
+        self.store_reservation(keys=[IDLE_DEADLINES],
+                               args=['one', '{}', 'lab', 0, 'student', 120, self.run, 'robot'])
+        self.redis.hset('lde:resources:robot:health', 'status', 'broken')
+        self.assertIsNone(self.allocate(args=['robot']))
+        self.assertEqual(self.script(args=['one'])[0], 'unavailable')
+        self.assertFalse(self.redis.hexists('lde:reservations:one', ':assigned'))
+        self.redis.hset('lde:resources:robot:health', 'status', 'healthy')
+        self.assertIsNone(self.allocate(args=['robot']))
+        self.assertEqual(self.queue_wait(args=['cancel', 'one']), 1)
+        self.assertIsNone(self.redis.zscore(IDLE_DEADLINES, 'one'))
+        self.store_reservation(keys=[IDLE_DEADLINES],
+                               args=['fresh', '{}', 'lab', 0, 'student', 120, self.run, 'robot'])
+        self.assertEqual(self.allocate(args=['robot']), 'fresh')
+
+    def test_bypass_still_respects_maintenance_owner_and_generation(self):
+        self.store_reservation(keys=[IDLE_DEADLINES],
+                               args=['one', '{}', 'lab', 0, 'student', 120, self.run, 'robot'])
+        self.redis.hset('lde:resources:robot:health', 'status', 'broken')
+        for field in ('maintenance', 'assigned', 'verified'):
+            key = 'lde:resources:robot:' + field
+            self.redis.set(key, 'other')
+            self.assertIsNone(self.allocate(args=['robot', 60, 'lab']))
+            self.assertEqual(self.redis.get(key), 'other')
+            self.redis.delete(key)
+        self.redis.set('lde:resources:robot:verified', self.run)
+        self.assertEqual(self.allocate(args=['robot', 60, 'lab']), 'one')
+
     def test_idle_wait_expires_across_candidates_even_when_resource_is_blocked(self):
         key = 'lde:reservations:waiting'
         owner = 'lde:resources:robot:assigned'
