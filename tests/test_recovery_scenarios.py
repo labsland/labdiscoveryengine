@@ -76,15 +76,19 @@ class Store:
     def copy(self):
         self.copies += 1
         target = self.folder / ('copy-%d' % self.copies)
-        shutil.copytree(self.data / 'appendonlydir', target)
+        # Redis 6 writes a single AOF. Redis 7+ stores a manifest and segments.
+        # The socket and log are outside this disposable data directory.
+        shutil.copytree(self.data, target)
         return target
 
     def restore(self, copy):
-        shutil.rmtree(self.data / 'appendonlydir')
-        shutil.copytree(copy, self.data / 'appendonlydir')
+        self.wipe()
+        shutil.copytree(copy, self.data)
 
     def cut_last_write(self):
-        last = sorted((self.data / 'appendonlydir').glob('*.incr.aof'))[-1]
+        last = self.data / 'appendonly.aof'
+        if not last.is_file():
+            last = sorted((self.data / 'appendonlydir').glob('*.incr.aof'))[-1]
         last.write_bytes(last.read_bytes()[:-5])
 
     def wipe(self):
