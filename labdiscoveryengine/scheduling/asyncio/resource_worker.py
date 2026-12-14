@@ -52,6 +52,10 @@ class ResourceWorker:
         self.task: Optional[asyncio.Task] = None
         self.resource_name: str = resource_name
         self.resource: Resource = lde_config.resources[resource_name]
+        self.health_bypass_labs = tuple(
+            name for name, lab in lde_config.laboratories.items()
+            if lab.bypass_resource_health and resource_name in lab.resources
+        )
         self.minimum_time_between_checks = 10 # seconds
 
     async def run(self):
@@ -121,7 +125,8 @@ class ResourceWorker:
         want to make sure we process them all.        
         """
         while True:
-            reservation_id = await async_lua_scripts.assign_reservation_to_resource(self.resource_name)
+            reservation_id = await async_lua_scripts.assign_reservation_to_resource(
+                self.resource_name, self.health_bypass_labs)
             logging.info(f"{self.resource_name} - {reservation_id}")
             if reservation_id is None:
                 break

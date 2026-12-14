@@ -9,6 +9,7 @@
 --
 -- * resource: str
 -- * initialization timeout: number
+-- * remaining arguments: laboratories configured to bypass resource health
 -------------------------------------
 
 -- Redis 3.2/4 require effect replication for writes after TIME. Enable it
@@ -33,6 +34,14 @@ if redis.call('get', resource_key .. ':verified') ~= run_id or
     return false
 end
 
+-- Health may have changed since admission. Read once in the same atomic
+-- operation as the claim. Only trusted worker configuration can opt out.
+local broken = redis.call('hget', resource_key .. ':health', 'status') == 'broken'
+local bypass = {}
+for i = 3, #ARGV do
+    bypass[ARGV[i]] = true
+end
+
 local reservation_id = false
 
 local priorities = redis.call("zrange", "lde:resources:" .. resource .. ":queues:priorities", 0, -1)
@@ -55,6 +64,12 @@ local function claim(id)
     local idle_deadline = redis.call('zscore', 'lde:queue-idle-deadlines', id)
     if idle_deadline and time >= tonumber(idle_deadline) then
         -- The sweeper will finish this request even if all candidates remain blocked.
+        return false
+    end
+    if broken and status ~= 'cancelling' and not bypass[redis.call('hget', key, 'laboratory')] then
+        -- Only this resource's queue entry was popped. Other candidates may
+        -- still claim it. If none remain, status already reports unavailable.
+        redis.call('publish', key .. ':channel', 'recheck')
         return false
     end
     if redis.call("hsetnx", key, ":assigned", 1) == 0 then
