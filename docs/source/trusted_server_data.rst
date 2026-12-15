@@ -54,8 +54,9 @@ payload. This feature does not secure an otherwise untrusted Redis deployment.
 Use the optional idempotent ``requestId`` contract and preserve an uncertain
 admission's identity. Reissuing a differently signed envelope with the same ID
 is a conflicting request, not a new authorization. Revoking permission while a
-request is queued refuses dispatch; conservative lifecycle handling may retain
-ownership for operator reconciliation. It never grants a fallback lab session.
+request is queued refuses dispatch. If the scheduler cannot confirm the
+outcome, it retains ownership during automatic revalidation. It never grants
+a fallback lab session.
 
 Roll out compatible web and worker processes together, with admissions drained.
 Do not run an old scheduler beside one using retained ownership/quarantine rules.
