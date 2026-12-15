@@ -25,35 +25,43 @@ assignment. It is not an echo of the requested resource. Existing clients can
 ignore this additive response field.
 
 Optional POST `requestId` (16–128 URL-safe alphanumeric/underscore/hyphen characters)
-provides idempotent external admission. IDs are scoped to the external account and
-bound to the complete JSON payload. Matching repeats return the same reservation
-status, conflicting parameters return 409. A claim with uncertain admission also
-returns 409 and must be reconciled, not retried using a new ID. Unassigned claims
-are retained seven days; ownership/quarantine makes the claim persistent, and
-verified release starts a new seven-day retention window. Clients must not reuse
-expired IDs. The atomic claim also checks retained reservation state: even if an
-older guard expired, existing state is never overwritten. Matching retained
-fingerprints recover status; old state without a fingerprint returns 409 for
-reconciliation. The storage script independently rejects duplicate IDs, and a
+provides idempotent external admission within a Redis generation.
+Each ID is scoped to the external account and bound to the complete JSON payload.
+Matching repeats return the same reservation status. Conflicting parameters
+return 409. If admission is uncertain, reconcile the claim before sending
+another request.
+
+LDE retains unassigned claims for seven days. Ownership keeps the claim
+until release, which starts a new seven-day retention window. After a Redis restart, retrying the
+same ID creates a new reservation in the new generation.
+Do not reuse expired IDs. The atomic claim checks retained reservation state
+even after an older guard expires. A matching fingerprint recovers status.
+Old state without a fingerprint returns 409 for reconciliation. The storage
+script independently rejects duplicate IDs, and a
 start-attempt marker prevents a stale pending state from initializing again.
-Requests without `requestId` retain their
-existing behavior. Failed authentication/admission validation occurs before claim.
+Authentication and admission validation happen before the claim. Requests
+without `requestId` retain their existing behavior.
 
 ## Ownership and rollout
 
-The allocation Lua script checks resource ownership before consuming any queue.
-Ownership has no TTL; verified cleanup releases only the matching owner atomically.
-Lost start responses, interrupted initialization, missing metadata and uncertain
-cleanup keep ownership and mark `reconciliation_required`. Restart and cancellation
-do not release an unknown session. Malformed cleanup responses are not success.
+The allocation script checks ownership, maintenance, verification in the
+current Redis generation and the latest published health before assignment.
+See [how queued requests use health](idle-readiness-health.md#a-failure-while-a-request-is-queued)
+for the effect of a failure while a request waits.
+
+Ownership has no TTL. A successful cleanup releases only the matching owner.
+If the outcome of a start or cleanup is uncertain, LDE records the reservation
+as `broken` with `reconciliation_required` and withdraws the resource. The old
+assignment can remain visible after the user session ends. Cancellation
+does not clear it. The scheduler releases it atomically when the
+[automatic reopening rule](idle-readiness-health.md#reopening-a-withdrawn-resource)
+succeeds. The former reservation stays broken.
 
 Unassigned queue requests retain the existing one-hour expiry. Allocation skips
-expired/terminal entries without recreating their hashes; it atomically makes an
-assigned request's metadata/resource set persistent. The external account can
-still poll/cancel its request from retained metadata after the legacy user-index
-TTL expires. Verified release reinstates one-hour retention for terminal records;
-quarantines remain persistent until explicit reconciliation. Missing cleanup state
-is never interpreted as "already finished".
+expired and terminal entries without recreating their hashes. It atomically
+preserves the assigned request and its resource set. The external account can
+still poll or cancel its request from retained metadata after the legacy user-index
+TTL expires. Release reinstates one-hour retention for terminal records.
 
 Cleanup accepts successful HTTP with an explicit finite numeric `should_finish`,
 or the supported LDL/WebLabLib `{"message":"Deleted"}` acknowledgement. Positive
@@ -66,12 +74,17 @@ quarantine merely to preserve their old apparent availability.
 
 Upgrade web and workers coherently after draining existing requests. Do not mix
 older schedulers that ignore retained owners with the new quarantine behavior.
-Persist/backup scheduler Redis: total data loss cannot be reconciled automatically
-with physical hardware and requires admission to stop until ownership is verified.
 
-Quarantined resources need explicit operator investigation of the exact lab and
-session before reconciliation. Never delete an owner merely because a queue is
-waiting. There is deliberately no force-release endpoint in this change.
+Keep durable Redis storage and backups. On a new Redis generation the scheduler
+retires previous work, reapplies persistent maintenance and revalidates each
+resource. A user whose reservation was lost must reserve again. See
+[Redis durability](source/redis_durability.rst#recovery-after-a-restart).
+
+If a resource stays out of service, check the laboratory's own readiness,
+its configured `reopen_after` and any maintenance record. A failed check
+restarts the sequence of successful checks. With `reopen_after: never`,
+changing that setting and restarting LDE is required to allow reopening.
+Never delete a retained assignment to make room for a waiting request.
 
 Tests include isolated Redis Lua allocation/status, scoped discovery, idempotent
 admission, lost startup, malformed cleanup, restart cancellation and stale-owner
@@ -111,11 +124,9 @@ A known session that uses its time budget reports `finishing` until cleanup
 succeeds, then `finished`. Initialization timeouts, invalid deadlines and
 failed cleanup report `broken`. A late ready response cannot revive the user session.
 
-This marker does **not** release the hardware assignment or erase cleanup state.
-A live worker disposes a known backend session and releases ownership only after
-confirmed cleanup. An uncertain start or cleanup remains quarantined for the
-existing recovery procedure. Ownership, epoch, Redis-generation, process and
-maintenance protections are unchanged. No new service or scheduler is required.
+The deadline marker leaves the assignment and cleanup state intact. A live
+worker disposes a known backend session and releases ownership on confirmed
+cleanup. An uncertain outcome follows the automatic reopening rule above.
 
 ### Redis deadline script compatibility
 

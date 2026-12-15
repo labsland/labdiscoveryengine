@@ -14,20 +14,19 @@ healthchecks:
     idle_only: true
 ```
 
-If any configured JSON check opts in, the resource's **entire composite health
-sample** is taken only while unassigned. Checks are not selectively omitted and
-the remaining checks are not mistaken for a full healthy result. Existing health
-and its original timestamp remain unchanged while assigned or quarantined.
+If any configured JSON check opts in, the regular composite health sample
+runs only while the resource is unassigned and outside maintenance. Skipping
+the sample preserves the previous result and timestamp. The separate
+[reopening check](#reopening-a-withdrawn-resource) can query the laboratory
+after its waiting period even if a failed reservation still owns the resource.
 
 Redis WATCH guards the ownership key across the HTTP checks and final atomic
 health write. An assignment change, including an acquire/release cycle, discards
 the sample. Real idle failures still mark the resource broken. The default is
 false; existing configurations and robot-only checkers retain their behavior.
 
-This is not ownership or cleanup enforcement. Persistent ownership, failed-cleanup
-quarantine, and backend cleanup confirmation still govern admission. This option
-does not make failed cleanup healthy, remove owners, or shorten cleanup. An idle
-sample is retried on the regular health-check interval (currently30 seconds).
+The worker waits 30 seconds between rounds. The option leaves cleanup,
+ownership and the withdrawal period unchanged.
 
 ## A failure while a request is queued
 
