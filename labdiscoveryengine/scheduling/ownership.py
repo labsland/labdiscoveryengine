@@ -25,9 +25,17 @@ TRANSITION = RUN_ID + """
 local base = KEYS[1]
 if ARGV[1] == '' or run ~= ARGV[1] or redis.call('GET', base .. ':verified') ~= run or
    redis.call('GET', base .. ':assigned') ~= ARGV[2] then return 0 end
-if ARGV[3] == 'claim' and redis.call('HSETNX', KEYS[2], 'start_attempted', '1') == 0 then return -1 end
+local first = 4
+if ARGV[3] == 'claim' or ARGV[3] == 'claim-test' then
+    if redis.call('HSETNX', KEYS[2], 'start_attempted', '1') == 0 then return -1 end
+    if ARGV[3] == 'claim-test' then
+        redis.call('HSET', base .. ':health', 'status', 'broken', 'source', 'robotchecker',
+                   'message', 'Awaiting the current test result', 'test_sha256', ARGV[4])
+        first = 5
+    end
+end
 local write = ARGV[3] == 'once' and 'HSETNX' or 'HSET'
-for i = 4, #ARGV, 2 do redis.call(write, KEYS[2], ARGV[i], ARGV[i + 1]) end
+for i = first, #ARGV, 2 do redis.call(write, KEYS[2], ARGV[i], ARGV[i + 1]) end
 if ARGV[3] == 'release' then
     if redis.call('HGET', KEYS[2], 'status') == 'finished' and redis.call('HEXISTS', KEYS[2], 'session_id') == 1 then
         redis.call('DEL', base .. ':failures')
@@ -79,6 +87,11 @@ if owner ~= '' then
     redis.call('EXPIRE', key .. ':resources', 3600)
     redis.call('EXPIRE', 'lde:external-request:' .. owner, 604800)
     redis.call('DEL', base .. ':assigned')
+end
+-- Do not expose a previous healthy result while awaiting the admission check.
+if ARGV[4] == 'admission' then
+    redis.call('HSET', base .. ':health', 'status', 'broken', 'source', 'robotchecker',
+               'message', 'Awaiting a confirmed test result')
 end
 redis.call('SET', base .. ':verified', run)
 redis.call('PUBLISH', base .. ':channel', 'verified')

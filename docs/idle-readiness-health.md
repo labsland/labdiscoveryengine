@@ -80,3 +80,27 @@ session is still open, and keeps starting.
 The native-idle proof (`recovery_only: true`), `recover_rejected_starts` and
 `expired_session_recovery` were retired. LDE refuses to load a configuration
 that still names any of them, rather than run without the gate it expects.
+
+## RobotChecker and public admission
+
+On robots whose automatic course requires an LDE booking, configure a
+`robotchecker` healthcheck with `admission_lab` (the existing private test
+laboratory) and `token_env` (the service environment variable holding the
+RobotChecker API token). Use an HTTPS status endpoint for the exact alias
+without query parameters. Include an idle-only passive `json-success` probe.
+Grant the private laboratory only to the checker. A normal laboratory must
+never bypass health.
+
+Only the passive checks prove technical release after the configured wait.
+The generation, maintenance, ownership and two-sample rules still apply.
+Reverification marks public health broken atomically until the automatic
+course result and the passive checks pass. An absent, malformed, manual or
+unreachable result prevents public use. Check connectivity and availability
+of the checker before enabling this policy.
+
+A test start invalidates the previous result. Until the matching reservation
+digest is reported by the checker, ordinary requests cannot claim the robot.
+The idle worker discards samples overlapping a reservation. The checker may
+retry using its private laboratory after release. Health bypass cannot remove
+an ownership hold or bypass maintenance. The result is the last published
+verdict and has no age guarantee. Keep checking that the scheduled tests run.

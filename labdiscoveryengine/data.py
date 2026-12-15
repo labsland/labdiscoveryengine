@@ -60,7 +60,11 @@ class RobotcheckerHealthcheck(HttpHealthcheck):
     """
     A healthcheck that understands the robotchecker /status/<name>/ JSON shape.
     """
-    pass
+    def __init__(self, identifier: str, url: str, timeout: float = 10,
+                 admission_lab: Optional[str] = None, token_env: Optional[str] = None):
+        super().__init__(identifier, url, timeout)
+        self.admission_lab = admission_lab
+        self.token_env = token_env
 
 class JsonSuccessHealthcheck(HttpHealthcheck):
     """Opt-in passive endpoint requiring HTTP 200 and JSON success=true."""
