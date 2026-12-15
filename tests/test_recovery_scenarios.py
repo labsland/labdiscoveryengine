@@ -419,6 +419,71 @@ class RecoveryScenarios(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lua('get_reservation_status.lua', 'ordinary')[0], 'unavailable')
         self.assertEqual(self.lua('get_reservation_status.lua', 'exempt')[0], 'finished')
 
+    async def test_admission_waits_for_matching_automatic_course_not_for_technical_release(self):
+        import hashlib
+        from labdiscoveryengine.data import RobotcheckerHealthcheck
+        name = 'healthy'
+        sync = self.store.sync
+        worker = self.workers[name]
+        key = 'lde:resources:healthy:health'
+        self.resources[name].healthchecks.append(
+            RobotcheckerHealthcheck('course', 'https://unused.invalid', admission_lab='service',
+                                    token_env='ROBOT_TEST_TOKEN'))
+        sync.hset(key, mapping={'status': 'healthy'})
+        self.assertTrue(await worker.check_hold())
+        self.clock.offset += REOPEN_AFTER
+        self.assertTrue(await worker.check_hold())
+        self.clock.offset += 61
+        self.assertFalse(await worker.check_hold())
+        self.assertEqual(sync.hget(key, 'status'), 'broken')
+        self.assertEqual(sync.get('lde:resources:healthy:verified'), self.run_id)
+
+        request = self.enqueue('ordinary', name)
+        exempt = request._replace(identifier='course', laboratory='service', user_identifier='course')
+        self.lua('store_reservation.lua', 'course', json.dumps(exempt.todict()), 'service',
+                 exempt.priority, 'course', '', name)
+        config = SimpleNamespace(resources=self.resources, laboratories={
+            'boards': SimpleNamespace(identifier='boards', category='test', resources=[name], bypass_resource_health=False),
+            'service': SimpleNamespace(identifier='service', category='test', resources=[name], bypass_resource_health=True),
+        })
+        await scheduler_redis.async_lua_scripts.initialize_asyncio_lua_scripts()
+        with patch.object(resource_worker, 'lde_config', config), patch.object(client_module, 'lde_config', config):
+            await asyncio.wait_for(resource_worker.ResourceWorker(name).process_all_existing_reservations(), 10)
+        self.assertEqual(self.labs.boards[name].users(), ['course'])
+        self.assertEqual(self.lua('get_reservation_status.lua', 'ordinary')[0], 'unavailable')
+        self.assertEqual(self.lua('get_reservation_status.lua', 'course')[0], 'finished')
+        self.assertEqual(sync.hget(key, 'test_sha256'), hashlib.sha256(b'course').hexdigest())
+        self.assertEqual(sync.hget(key, 'status'), 'broken')
+
+        # A previous success, a manual success, or a failure cannot qualify this robot.
+        from unittest.mock import AsyncMock, MagicMock
+        import os
+        async def sample(payload):
+            session = MagicMock()
+            response = MagicMock(status=200)
+            response.json = AsyncMock(return_value=payload)
+            session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+            factory = MagicMock()
+            factory.return_value.__aenter__ = AsyncMock(return_value=session)
+            with patch.dict(os.environ, ROBOT_TEST_TOKEN='private'), patch.object(
+                    checks.aiohttp, 'ClientSession', factory):
+                return await worker._admission_health(self.resources[name].healthchecks[-1])
+        for payload in [None, {}, {'found': False}, {'found': True, 'success': False},
+                        {'found': True, 'success': True},
+                        {'found': True, 'success': True, 'reservation_sha256': 'a' * 64}]:
+            self.assertEqual((await sample(payload)).status, 'broken')
+        good = await sample(dict(found=True, success=True, reservation_sha256=hashlib.sha256(b'course').hexdigest()))
+        self.assertEqual(good.status, 'healthy')
+        worker._admission_health = AsyncMock(return_value=good)
+        self.labs.boards[name].connected = False
+        await worker.check_robotchecker_health()
+        self.assertEqual(sync.hget(key, 'status'), 'broken')
+        self.labs.boards[name].connected = True
+        await worker.check_robotchecker_health()
+        self.assertEqual(sync.hget(key, 'status'), 'healthy')
+        self.enqueue('next-student', name)
+        await self.run_session(name, 'next-student')
+
     async def test_half_written_last_write(self):
         await self.scenario('half-written last write')
 

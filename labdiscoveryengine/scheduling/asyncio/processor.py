@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import time
@@ -56,6 +57,8 @@ class ResourceReservationProcessor:
     async def ownership(self, action='check', **fields):
         """Compare and mutate in one Redis operation; a stale processor exits."""
         args = [self.generation, self.reservation_id, action]
+        if action == 'claim-test':
+            args.append(hashlib.sha256(self.reservation_id.encode()).hexdigest())
         for key, value in fields.items():
             args.extend([key, value])
         result = await aioredis_store.eval(TRANSITION, 3, self.resource_keys.base(),
@@ -246,7 +249,14 @@ class ResourceReservationProcessor:
         """
         # Claim before any external start. A stale/replayed pending state must
         # never restart a session whose outcome was already attempted.
-        claimed = await self.ownership('claim', status=ReservationKeys.states.initializing)
+        action = 'claim'
+        for check in getattr(self.resource, 'healthchecks', ()) or ():
+            if getattr(check, 'admission_lab', None) and check.admission_lab == reservation_request.laboratory:
+                # Bind the next verdict before the remote start. An earlier success
+                # must never reopen admission between disposal and publication.
+                action = 'claim-test'
+                break
+        claimed = await self.ownership(action, status=ReservationKeys.states.initializing)
         if not claimed:
             return await self.fail_closed('Laboratory start was already attempted')
         await self.ownership()

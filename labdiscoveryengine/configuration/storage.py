@@ -277,6 +277,13 @@ def get_latest_configuration(configuration: Optional[StoredConfiguration] = None
             raise InvalidConfigurationValueError(f"Invalid laboratories in file {configuration_files[ConfigurationFileNames.laboratories].absolute()}: {err}")
 
     if {ConfigurationFileNames.resources, ConfigurationFileNames.laboratories} & set(configuration_values):
+        for name, resource in configuration.resources.items():
+            for check in resource.healthchecks:
+                if isinstance(check, RobotcheckerHealthcheck) and check.admission_lab:
+                    lab = configuration.laboratories.get(check.admission_lab)
+                    if not lab or not lab.bypass_resource_health or name not in lab.resources:
+                        raise InvalidConfigurationValueError(
+                            f'{name}: RobotChecker needs an existing bypass laboratory for this resource')
         _warn_short_reopen(configuration)
 
     if ConfigurationFileNames.credentials in configuration_values:
@@ -406,7 +413,15 @@ def _parse_healthchecks_config(config: Optional[dict]) -> List[Healthcheck]:
             timeout = float(healthcheck_properties.get('timeout') or 10)
 
         if healthcheck_type == 'robotchecker':
-            result.append(RobotcheckerHealthcheck(identifier=healthcheck_identifier, url=healthcheck_url, timeout=timeout))
+            lab = healthcheck_properties.get('admission_lab')
+            token_env = healthcheck_properties.get('token_env')
+            if lab is not None or token_env is not None:
+                if not (isinstance(lab, str) and lab.strip() and isinstance(token_env, str)
+                        and token_env.isidentifier() and isinstance(healthcheck_url, str)
+                        and healthcheck_url.startswith('https://') and '?' not in healthcheck_url):
+                    raise InvalidConfigurationValueError(
+                        'RobotChecker admission requires admission_lab, token_env and an HTTPS URL without query')
+            result.append(RobotcheckerHealthcheck(healthcheck_identifier, healthcheck_url, timeout, lab, token_env))
         elif healthcheck_type == 'json-success':
             idle_only = healthcheck_properties.get('idle_only', False)
             if not isinstance(idle_only, bool):
@@ -416,6 +431,11 @@ def _parse_healthchecks_config(config: Optional[dict]) -> List[Healthcheck]:
         else:
             result.append(HttpHealthcheck(identifier=healthcheck_identifier, url=healthcheck_url, timeout=timeout))
 
+    if any(isinstance(c, RobotcheckerHealthcheck) and c.admission_lab for c in result):
+        if (sum(isinstance(c, RobotcheckerHealthcheck) for c in result) != 1
+                or not any(isinstance(c, JsonSuccessHealthcheck) and c.idle_only for c in result)):
+            raise InvalidConfigurationValueError(
+                'Admission requires one RobotChecker and a passive idle_only json-success check')
     return result
 
 def _parse_cameras_config(config: Optional[dict]) -> List[Camera]:

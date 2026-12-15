@@ -3,6 +3,8 @@ import ast
 import datetime
 import logging
 import math
+import os
+import re
 import time
 from typing import Optional
 import aiohttp
@@ -79,7 +81,10 @@ class ResourceHealthchecksWorker:
             except Exception as err:
                 logger.error(f"Error checking health of resource {self.resource_name}: {err}", exc_info=True)
                 try:
-                    await self.mark_as_unknown(str(err), source="healthcheck-worker")
+                    if self._admission_check():
+                        await self.mark_as_broken('Admission check unavailable', source="healthcheck-worker")
+                    else:
+                        await self.mark_as_unknown(str(err), source="healthcheck-worker")
                 except Exception:
                     pass  # Redis itself may be restarting; retry on the next round.
                 await asyncio.sleep(self.minimum_time_between_checks)
@@ -132,7 +137,9 @@ class ResourceHealthchecksWorker:
             return True
         if started - self.hold['free_since'] < FREE_SEPARATION:
             return True
-        result = await aioredis_store.eval(REOPEN, 1, keys.base(), run_id, owner or '', cycle or '')
+        gated = self._admission_check()
+        result = await aioredis_store.eval(REOPEN, 1, keys.base(), run_id, owner or '', cycle or '',
+                                           'admission' if gated else '')
         self.hold = None
         if result == 1:
             if self._checks():
@@ -140,7 +147,8 @@ class ResourceHealthchecksWorker:
             else:
                 how = f'by time, {wait:g} + {FREE_SEPARATION} s after its withdrawal (it has no checks)'
             logger.warning('[%s] Reopened %s (previous owner: %s)', self.resource_name, how, owner or 'none')
-            await self.mark_as_fixed(source='laboratory-free')
+            if not gated:
+                await self.mark_as_fixed(source='laboratory-free')
             return False
         return True
 
@@ -154,6 +162,9 @@ class ResourceHealthchecksWorker:
     def _checks(self):
         return [check for check in self.resource.healthchecks
                 if isinstance(check, (RobotcheckerHealthcheck, JsonSuccessHealthcheck))]
+
+    def _admission_check(self):
+        return any(isinstance(c, RobotcheckerHealthcheck) and c.admission_lab for c in self._checks())
 
     async def _confirm_free(self):
         # Its checks (for example the laboratory's /healthcheck or a robot
@@ -216,7 +227,13 @@ class ResourceHealthchecksWorker:
             if isinstance(healthcheck, JsonSuccessHealthcheck):
                 states.append(await self._run_json_success_healthcheck(healthcheck))
             else:
-                states.append(await self._run_robotchecker_healthcheck(healthcheck))
+                if healthcheck.admission_lab:
+                    # An active test cannot be run while a technical hold owns
+                    # the resource. Only passive checks can prove it free.
+                    if not require_all:
+                        states.append(await self._admission_health(healthcheck))
+                else:
+                    states.append(await self._run_robotchecker_healthcheck(healthcheck))
 
         broken_states = [state for state in states if state.status == ResourceHealth.states.broken]
         if broken_states:
@@ -250,6 +267,33 @@ class ResourceHealthchecksWorker:
             status=ResourceHealth.states.healthy if healthy else ResourceHealth.states.broken,
             message=None if healthy else f'{healthcheck.identifier}: success was not confirmed',
             source='json-success')
+
+    async def _admission_health(self, check):
+        # Called inside the idle-only watch. A concurrent booking invalidates
+        # this sample, even if it ends before the HTTP request completes.
+        expected = await aioredis_store.hget(self.resource_keys.health(), 'test_sha256')
+        message = 'RobotChecker result unavailable'
+        try:
+            timeout = aiohttp.ClientTimeout(total=check.timeout)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(check.url, params={'token': os.environ[check.token_env]},
+                                       allow_redirects=False) as response:
+                    data = await response.json() if response.status == 200 else None
+            if isinstance(data, dict) and data.get('found') is True:
+                digest = data.get('reservation_sha256')
+                if data.get('success') is False:
+                    message = 'RobotChecker did not pass'
+                elif data.get('success') is True:
+                    if (isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest)
+                            and (expected is None or digest == expected)):
+                        return ResourceHealth(self.resource_name, ResourceHealth.states.healthy,
+                                              source='robotchecker')
+                    message = 'Awaiting the current automatic test receipt'
+        except Exception:
+            # The request URL may contain a private token.
+            pass
+        return ResourceHealth(self.resource_name, ResourceHealth.states.broken,
+                              message=message, source='robotchecker')
 
     async def _run_robotchecker_healthcheck(self, healthcheck: RobotcheckerHealthcheck) -> ResourceHealth:
         timeout = aiohttp.ClientTimeout(total=healthcheck.timeout)

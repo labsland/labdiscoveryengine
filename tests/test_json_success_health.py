@@ -18,6 +18,20 @@ class JsonSuccessHealthTest(unittest.IsolatedAsyncioTestCase):
         self.worker.resource_keys = ResourceKeys('board-1')
         self.check = JsonSuccessHealthcheck('controller', 'http://example.invalid/status', timeout=3)
 
+    def test_admission_requires_idle_readiness_and_private_test_route(self):
+        test = dict(type='robotchecker', url='https://example.invalid/', admission_lab='test',
+                    token_env='PRIVATE_TOKEN')
+        passive = dict(type='json-success', url='http://localhost/healthcheck', idle_only=True)
+        for config in [dict(check=test), dict(check=test, native=dict(passive, idle_only=False)),
+                       dict(check=dict(test, token_env=None), native=passive),
+                       dict(check=dict(test, url='http://example.invalid/'), native=passive),
+                       dict(check=test, other=test, native=passive)]:
+            with self.assertRaises(InvalidConfigurationValueError):
+                _parse_healthchecks_config(config)
+        parsed = _parse_healthchecks_config(dict(check=test, native=passive))
+        self.assertEqual(parsed[0].admission_lab, 'test')
+        self.assertEqual(parsed[0].token_env, 'PRIVATE_TOKEN')
+
     def test_only_explicit_type_activates_new_health_gate(self):
         checks = _parse_healthchecks_config({'legacy': 'http://example.invalid',
             'controller': {'type': 'json-success', 'url': self.check.url}})
